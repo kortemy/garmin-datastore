@@ -34,10 +34,17 @@ def sync_status() -> dict[str, Any]:
                where account_id = %s group by state""",
             (health["account_id"],),
         ).fetchall()
+        snapshot = conn.execute(
+            """select calendar_date, lpad(slot_hour::text, 2, '0') || ':00' as at, captured_at
+               from garmin.wellness_snapshots where account_id = %s
+               order by calendar_date desc, slot_hour desc limit 1""",
+            (health["account_id"],),
+        ).fetchone()
     health.pop("account_id", None)
     return {
         "health": health,
         "coverage": coverage,
+        "latest_wellness_snapshot": snapshot,
         "domains_by_state": {d["state"]: d["domains"] for d in domains},
         "recent_runs": runs,
         "failed_units": failing,

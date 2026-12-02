@@ -50,10 +50,15 @@ def _devices(raw: Any, key: str) -> Rows:
                         lambda d: d.get("productDisplayName") or d.get("displayName"))
 
 
+def _fetch_gear(src, key: str) -> Any:
+    # Retired gear too (it can be re-activated, and old activities still link it); the default page is 20.
+    return src.call("get_gear_list", 0, 200, ["ACTIVE", "RETIRED"])
+
+
 def _gear(raw: Any, key: str) -> Rows:
     return _entity_list(
         "gear", raw, lambda g: g.get("uuid"),
-        lambda g: " ".join(x for x in (g.get("brand"), g.get("model")) if x) or g.get("displayName"),
+        lambda g: g.get("name") or " ".join(x for x in (g.get("brand"), g.get("model")) if x) or g.get("displayName"),
         children=lambda g: [("gear_stats", g.get("uuid"))],
     )
 
@@ -149,7 +154,6 @@ def _detail(method: str):
 
 TYPED = [
     ("devices", "get_devices", _devices),
-    ("gear", "get_gear_list", _gear),
     ("personal_records", "get_personal_record", _personal_records),
     ("goals", "get_user_goals", _goals),
     ("badges", "get_earned_badges", _badges),
@@ -170,6 +174,7 @@ TYPED = [
 ]
 for _name, _method, _norm in TYPED:
     register(Domain(_name, "snapshot", _snap(_method), _norm, priority=30, refresh_hours=DAILY_H))
+register(Domain("gear", "snapshot", _fetch_gear, _gear, priority=30, refresh_hours=DAILY_H))
 
 register(Domain("gear_stats", "entity", _detail("get_gear_stats"), _gear_stats, priority=25))
 register(Domain("workout_detail", "entity", _detail("get_workout_by_id"), _workout_detail, priority=25))

@@ -93,7 +93,8 @@ def date_range(start: str | None, end: str | None, default_days: int = 7,
 # ---------------------------------------------------------------- wellness
 
 
-def daily_wellness(start: str | None, end: str | None, fields: list[str] | None) -> dict[str, Any]:
+def daily_wellness(start: str | None, end: str | None, fields: list[str] | None,
+                   snapshots: bool = False) -> dict[str, Any]:
     s, e = date_range(start, end)
     rows = read("""select * from garmin.v_daily_wellness
                    where account_id = %(account)s and date between %(s)s and %(e)s order by date""",
@@ -101,7 +102,32 @@ def daily_wellness(start: str | None, end: str | None, fields: list[str] | None)
     if fields:
         keep = set(fields) | {"date"}
         rows = [{k: v for k, v in r.items() if k in keep} for r in rows]
+    if snapshots:
+        by_day: dict[Any, list[dict[str, Any]]] = {}
+        for snap in wellness_snapshots(s, e):
+            by_day.setdefault(snap.pop("calendar_date"), []).append(snap)
+        for r in rows:
+            if r["date"] in by_day:
+                r["snapshots"] = by_day[r["date"]]
     return {"start": s, "end": e, "days": rows}
+
+
+def wellness_snapshots(s: dt.date, e: dt.date) -> list[dict[str, Any]]:
+    """The 4-hourly snapshots (state as of 04:00, 08:00, …, 24:00 local), typed columns only."""
+    return read(
+        """select calendar_date, lpad(slot_hour::text, 2, '0') || ':00' as at,
+                  to_char((captured_at at time zone 'UTC') + make_interval(mins => coalesce(utc_offset_min, 0)),
+                          'HH24:MI') as captured_local,
+                  body_battery, body_battery_high, body_battery_low, body_battery_charged, body_battery_drained,
+                  readiness_score, readiness_level,
+                  to_char((readiness_reading_utc at time zone 'UTC')
+                          + make_interval(mins => coalesce(utc_offset_min, 0)), 'MM-DD HH24:MI') as readiness_at,
+                  readiness_morning_score, sleep_score, hrv_overnight, resting_hr, avg_stress, steps,
+                  active_kcal, intensity_min, acute_load, nullif(stale_domains, '{}') as stale_domains
+           from garmin.wellness_snapshots
+           where account_id = %(account)s and calendar_date between %(s)s and %(e)s
+           order by calendar_date, slot_hour""",
+        {"s": s, "e": e}, limit=MAX_ROWS)
 
 
 def sleep(start: str | None, end: str | None) -> dict[str, Any]:
@@ -363,6 +389,8 @@ def calendar_items(start: str | None, end: str | None, item_type: str | None) ->
 
 QUERYABLE = [
     ("v_daily_wellness", "one row per day: readiness, sleep, HRV, RHR, stress, Body Battery, steps, load"),
+    ("wellness_snapshots", "the day's wellness state every 4 h as it was then (slot_hour 4..20 local, 24 = end of "
+                           "day; from 2026-12-02): Body Battery, readiness, stress, steps + full rows as jsonb"),
     ("v_activities", "activities with pace, HR, training effect/load, RPE, weather, gear"),
     ("v_body", "weigh-ins and blood pressure"),
     ("v_latest_performance", "latest value per performance metric"),

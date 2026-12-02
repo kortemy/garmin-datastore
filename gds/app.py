@@ -35,7 +35,8 @@ INSTRUCTIONS = (
 )
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 # Writes are idempotent per idempotency_key. "Additive" ones only add data; the others change or
-# remove something (only things this system created, except activity edits and gear status).
+# remove something (only things this system created, except activity edits, gear status and deleting
+# gear that no activity uses).
 ADD = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 CHANGE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True)
 CONFIRM = ("Changes Garmin: call with dry_run=true first, show the user the preview, and repeat with "
@@ -60,11 +61,14 @@ def build_server(**auth_kwargs: Any) -> MCPServer:
 
     @mcp.tool(annotations=READ)
     def get_daily_wellness(start: str | None = None, end: str | None = None,
-                           fields: list[str] | None = None) -> dict[str, Any]:
+                           fields: list[str] | None = None, snapshots: bool = False) -> dict[str, Any]:
         """One row per day (default: last 7 days): readiness (+factors, morning score), sleep score/stages/
         times, overnight HRV + status, resting HR, Body Battery, stress, steps, intensity minutes, training
-        status, acute/chronic load, ACWR, load focus, VO2max. `fields` limits the columns returned."""
-        return tools.daily_wellness(start, end, fields)
+        status, acute/chronic load, ACWR, load focus, VO2max. These are the day's latest values. `fields`
+        limits the columns returned. snapshots=true adds each day's 4-hourly snapshots (from 2026-12-02):
+        the state as it was at 04:00, 08:00, 12:00, 16:00, 20:00 and 24:00 local (Body Battery now/high/
+        low, latest readiness, stress, steps…), e.g. to compare the morning with the evening."""
+        return tools.daily_wellness(start, end, fields, snapshots)
 
     @mcp.tool(annotations=READ)
     def get_sleep(start: str | None = None, end: str | None = None) -> dict[str, Any]:
@@ -236,8 +240,8 @@ def _write_tools(mcp: MCPServer) -> None:
     @mcp.tool(annotations=CHANGE, description=_confirm(
         "W-6. Edit an activity: name, description (replaces the current notes), activity_type (Garmin type "
         "key, e.g. 'basketball', 'strength_training'), rpe (1-10), feel (0 very weak, 25, 50 normal, 75, 100 "
-        "very strong), add/remove gear by uuid (get_entities kind='gear'). Previous values are kept so "
-        "undo_write can restore them."))
+        "very strong), add/remove one gear item by uuid or name. To change which shoes were used, prefer "
+        "set_activity_gear. Previous values are kept so undo_write can restore them."))
     def update_activity(idempotency_key: str, activity_id: int, name: str | None = None,
                         description: str | None = None, activity_type: str | None = None, rpe: int | None = None,
                         feel: int | None = None, add_gear_uuid: str | None = None,
@@ -256,15 +260,36 @@ def _write_tools(mcp: MCPServer) -> None:
                                              distance_km, description, dry_run)
 
     @mcp.tool(annotations=CHANGE, description=_confirm(
-        "W-8. Gear. action='create' (brand, model, optional name, gear_type SHOES|BIKE|OTHER, "
-        "first_use_date, max_distance_km, default_for activity types), 'retire' / 'activate' (gear_uuid), "
-        "'set_defaults' (gear_uuid + default_for: the activity types it is the default for; [] clears)."))
+        "W-8. Manage gear (shoes, bikes) in Garmin. get_entities kind='gear' lists it with uuid, status and "
+        "km used; gear_uuid also accepts a name ('Novablast 6').\n"
+        "- action='create': brand + model (e.g. 'ASICS', 'Novablast 6'); optional name (nickname), gear_type "
+        "SHOES (default) | BIKE | OTHER, first_use_date (YYYY-MM-DD, default today), max_distance_km "
+        "(retirement reminder, e.g. 600), notes, default_for (activity type keys, e.g. ['running']).\n"
+        "- action='retire' / 'activate': take a pair out of use / back in. Retiring is the normal way to "
+        "remove worn-out shoes: their history and totals stay.\n"
+        "- action='delete': removes gear permanently. Allowed for gear this system created, or gear with no "
+        "linked activities; anything else must be retired instead.\n"
+        "- action='set_defaults': gear_uuid + default_for (the activity types it is the default for; [] "
+        "clears).\n"
+        "undo_write reverses create (deletes it), retire and activate."))
     def manage_gear(idempotency_key: str, action: str, gear_uuid: str | None = None, brand: str | None = None,
                     model: str | None = None, name: str | None = None, gear_type: str = "SHOES",
                     first_use_date: str | None = None, max_distance_km: float | None = None,
-                    default_for: list[str] | None = None, dry_run: bool = True) -> dict[str, Any]:
-        return writes.manage_gear(idempotency_key, action, gear_uuid, brand, model, name, gear_type,
-                                  first_use_date, max_distance_km, default_for, dry_run)
+                    default_for: list[str] | None = None, notes: str | None = None,
+                    dry_run: bool = True) -> dict[str, Any]:
+        return writes.manage_gear(idempotency_key, action, gear_uuid=gear_uuid, brand=brand, model=model,
+                                  name=name, gear_type=gear_type, first_use_date=first_use_date,
+                                  max_distance_km=max_distance_km, default_for=default_for, notes=notes,
+                                  dry_run=dry_run)
+
+    @mcp.tool(annotations=CHANGE, description=_confirm(
+        "W-6. Set which gear an activity used, e.g. the shoes worn: gear is the complete list of gear uuids or "
+        "names for that activity (['Sonicblast 2']); anything else linked to it (often the default pair "
+        "Garmin added automatically) is unlinked, and [] removes all gear. Gear totals in Garmin follow. "
+        "undo_write restores the previous gear."))
+    def set_activity_gear(idempotency_key: str, activity_id: int, gear: list[str],
+                          dry_run: bool = True) -> dict[str, Any]:
+        return writes.set_activity_gear(idempotency_key, activity_id, gear, dry_run)
 
     if strava.configured():
         @mcp.tool(annotations=CHANGE, description=_confirm(
@@ -282,8 +307,9 @@ def _write_tools(mcp: MCPServer) -> None:
 
     @mcp.tool(annotations=CHANGE, description=_confirm(
         "Reverse an earlier write by write_id (see get_write_log): deletes a weigh-in, blood pressure reading, "
-        "workout, schedule or manual activity this system created, subtracts logged water, or restores an "
-        "activity's previous name/description/type/RPE/gear, or a Strava activity's previous title/description."))
+        "workout, schedule, manual activity or gear this system created, subtracts logged water, flips a gear "
+        "retire/activate back, or restores an activity's previous name/description/type/RPE/gear, or a Strava "
+        "activity's previous title/description."))
     def undo_write(idempotency_key: str, write_id: int, dry_run: bool = True) -> dict[str, Any]:
         return writes.undo_write(idempotency_key, write_id, dry_run)
 

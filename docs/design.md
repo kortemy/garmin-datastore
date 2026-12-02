@@ -147,6 +147,7 @@ Daily-keyed tables use `calendar_date date` (the Garmin local calendar date) and
 | `weigh_ins` | account × timestamp | Weight, BMI, body fat %, body water %, bone/muscle mass, visceral fat, metabolic age, source |
 | `blood_pressure` | account × timestamp | Systolic, diastolic, pulse, notes |
 | `entities` | account × kind × entity_id | **Snapshot domains** as jsonb docs + a few typed columns: profile, settings, devices, gear (+ stats), personal records, goals, badges, challenges, workouts, training plans, calendar items |
+| `wellness_snapshots` | account × date × slot hour | The day's wellness state every 4 h as it was then (§25): Body Battery now/high/low, latest readiness, stress, steps… + the `v_daily_wellness`, `daily_summary` and readiness rows as jsonb. Insert-only |
 
 ### 4.4 Intraday data: arrays, not rows
 
@@ -243,8 +244,9 @@ re-checked monthly.
    RETURNING`). If held, it exits immediately. One tick at a time per account.
 2. Checks account status: `needs_reauth` → exit; `cooldown` → exit until the cooldown ends.
 3. **Plans**: ensures work units exist for anything due:
-   - every **3 h** (configurable): recent-window units for DAILY/RANGE domains, the
-     activity list scan, and SNAPSHOT domains once a day;
+   - once per **local 4-hour slot** (00:00, 04:00, … 20:00; `GDS_INCREMENTAL_EVERY_H`, a
+     divisor of 24): recent-window units for DAILY/RANGE domains and the activity list
+     scan; SNAPSHOT domains once a day. *(Every 3 h since the last pass until §25.)*
    - **backfill**: all DAILY dates from `backfill_start` to today and all discovered
      activities, generated once and worked **newest → oldest**, so the most useful
      data lands first.
@@ -252,7 +254,10 @@ re-checked monthly.
    **time budget of ~240 s** is used, leaving headroom under the 300 s limit.
 5. Writes the `sync_runs` row, persists the token if it changed, releases the lease.
 
-Outside the 3-hourly window and after backfill, most ticks find nothing due and finish
+6. Takes the slot's **wellness snapshot** once the day's wellness units were fetched in
+   that slot (§25).
+
+Outside the slot boundaries and after backfill, most ticks find nothing due and finish
 in about a second.
 
 ### 6.2 Work unit execution
@@ -362,7 +367,7 @@ All run as `gds_reader` and return compact JSON with units in field names (`_kg`
 | Tool | Purpose |
 |---|---|
 | `get_sync_status` | Freshness, backfill %, account status. Claude calls this first and states data gaps honestly |
-| `get_daily_wellness(start, end, fields?)` | Rows from `v_daily_wellness`, the main recovery tool |
+| `get_daily_wellness(start, end, fields?, snapshots?)` | Rows from `v_daily_wellness`, the main recovery tool; `snapshots=true` adds the 4-hourly snapshots of each day (§25) |
 | `get_sleep(start, end)` | Sleep detail incl. stage timeline summary |
 | `get_intraday(metric, date, bucket="15m")` | Bucketed series, e.g. "when did stress spike?" |
 | `list_activities(start, end, type?)` | Activity summaries |
@@ -385,8 +390,9 @@ All run as `gds_reader` and return compact JSON with units in field names (`_kg`
 | `log_hydration(ml, date?)` | `add_hydration_data` | W-4 |
 | `log_blood_pressure(sys, dia, pulse, time?, notes?)` | `set_blood_pressure` | W-5 |
 | `update_activity(activity_id, name?, description?, activity_type?, rpe?, feel?, add/remove_gear_uuid?)` | `update_activity` (one PUT), `add/remove_gear_to/from_activity` | W-6 |
+| `set_activity_gear(activity_id, gear)` | `get_activity_gear`, then `remove_gear_from_activity` / `add_gear_to_activity` for the difference | W-6 |
 | `create_manual_activity(activity_type, start, duration_min, name, distance_km?)` | `create_manual_activity_from_json` | W-7 |
-| `manage_gear(action, …)` | `create_gear`, `set_gear_status`, `update_gear` (defaults) | W-8 |
+| `manage_gear(action, …)`: create, retire, activate, delete, set_defaults | `POST gear-service/gear/v2` (own request, §25), `set_gear_status`, `delete_gear`, `update_gear` (defaults) | W-8 |
 | `undo_write(write_id)`, `get_write_log` | the matching delete / restore | FR-18/19 |
 
 *(Updated in M5; see §21 for what changed from the original plan.)*
@@ -502,8 +508,10 @@ The weekly Claude review also calls `get_sync_status` and mentions stale data
   that day's offset and stored as proper `timestamptz` UTC plus local wall time.
 - Activities store `start_utc`, `start_local`, and `utc_offset_min` from
   `startTimeGMT`/`startTimeLocal`.
-- The "every 3 h" schedule and the 08:00 watchdog use the account's home timezone from
-  config (an IANA zone in CET/CEST, set at deploy), but nothing data-related depends on it.
+- The 4-hour slots (§25) follow the athlete's local time: Garmin's timezone setting
+  (`s_user_timezone`, else the configured home timezone), or, while travelling, the UTC
+  offset of the latest synced day when it differs from that zone. The watchdog runs at
+  06:00 UTC. Nothing else data-related depends on the configured zone.
 
 ## 12. Risks & fallbacks
 
@@ -769,7 +777,7 @@ differed.
 | W-5 blood pressure | ok; **normaliser verified** on the real payload. Garmin sends `category` (AHA, e.g. ELEVATED) and `categoryName` (the account's ESH scale, e.g. NORMAL); we store `categoryName` |
 | W-6 activity edit | name, notes, type, RPE (stored ×10), feel, add/remove gear in one call; undo restored all |
 | W-7 manual activity | private `other` activity created, deleted by undo |
-| W-8 gear | linking/unlinking on an activity verified; **create / retire / set defaults not run live** (Garmin has no gear delete, so a test pair would stay) |
+| W-8 gear | linking/unlinking on an activity verified; create / retire / delete verified in §25 (create was broken until then); set defaults not run live |
 
 **Sync fixes found while testing**
 - `replace_missing` compared keys as text; a `timestamptz` key (blood pressure) prints
@@ -871,3 +879,63 @@ differed.
   pending unit without a boost keeps its attempts.
 - Local run against production: 17 units queued (16 daily domains for today + the activity
   index), all 17 fetched, 0 left queued.
+
+## 25. Gear management and 4-hourly wellness snapshots (2026-12-02)
+
+**Gear (W-8, W-6).**
+- **Create was broken:** both shoe creations from Claude chat on 2026-11-26 failed with HTTP 400
+  (the shoes were then added by hand). Garmin's body shows why: `'createGear.arg1.notes' size must be
+  between 1 and 2000 (provided value: )`. The library always sends `"notes": ""` (same in 0.3.21),
+  so `manage_gear create` now sends the web form's body itself through `Source.write_api` (a raw
+  connectapi request with the library's error mapping, keeping Garmin's validation message), with
+  `notes` and `name` only when given. Without a nickname Garmin shows brand + model, like the
+  shoes added in the web app.
+- **Delete exists** (`DELETE gear-service/gear/v2/{uuid}`, the web app's "Delete gear"); §21's "no
+  gear delete" was wrong. FR-18 still applies: `manage_gear delete` removes gear this system created,
+  or gear with no linked activities. A used pair not created here is refused with "retire it instead",
+  since deleting it would erase its history. Retiring keeps history and totals and can be undone.
+- **Retired gear was invisible:** `get_gear_list()` without a status filter returns active gear only,
+  so a retired pair dropped out of `entities` and could never be re-activated. The gear snapshot now
+  asks for `ACTIVE` + `RETIRED` (up to 200).
+- **`set_activity_gear(activity_id, gear)`** sets exactly which gear an activity used. `gear` holds uuids
+  or names (`'Sonicblast 2'`). The diff is taken against Garmin's live links (`get_activity_gear`),
+  not the synced copy: unlink the rest (usually the default pair Garmin added on upload), link
+  what's missing. It resyncs the activity's gear, the gear list and the stats of each changed pair.
+  `undo_write` restores the previous links. Gear lookups everywhere accept a uuid (dashed or not) or
+  a name: an exact nickname / "brand model", else a unique substring, with active gear preferred.
+- **`activities.gear` items now carry `uuid`** (dashed, same as `get_entities kind='gear'`; the legacy
+  activity endpoint returns it undashed). Backfilled with `renormalize activity_gear` (41 activities).
+- **Undo:** `manage_gear` create → delete, retire ↔ activate; `set_activity_gear` → previous gear.
+- **Live test** (writes 123–128, a `GDS TEST Probe Shoe`): create without nickname → set it as the gear of
+  the 2026-12-02 run (Novablast unlinked, test shoe linked, DB updated inline) → undo (Novablast back)
+  → retire (still listed, `RETIRED`) → undo (active) → delete refused for the Novablast (38
+  activities, not created here) → delete of the test shoe (gone from Garmin, `entities` and
+  `work_units`; create write marked undone). Real gear unchanged.
+
+**4-hourly snapshots.** Daily rows are upserted in place, so a day's Body Battery, latest readiness,
+stress and steps only ever show the latest values. After an afternoon run the morning state is gone
+from `v_daily_wellness` (readiness readings themselves are kept per timestamp in `training_readiness`,
+and the intraday arrays keep every sample).
+- The incremental pass now runs once per **local slot** of `GDS_INCREMENTAL_EVERY_H` hours (default 4,
+  must divide 24): due when `last_incremental_at` is before the current slot's start, so passes follow
+  00:00, 04:00, … 20:00 local instead of "3 h after the last one". Local time = Garmin's timezone
+  setting, unless the latest synced day's UTC offset differs (travel). Then that fixed offset is used,
+  so in Panama the 08:00 snapshot is 08:00 Panama time. DST changes apply mid-day at home.
+- **`garmin.wellness_snapshots`**, insert-only, key (account, date, slot_hour). After the slot's pass,
+  the tick checks whether all five wellness domains of the slot's day (`summary`, `sleep`, `hrv`,
+  `readiness`, `training_status`) were fetched since the slot began. A unit that was tried and
+  failed doesn't hold it back; it is listed in `stale_domains`. Then it writes typed columns (Body
+  Battery most recent/high/low/charged/drained, latest readiness score/level/time, morning
+  readiness, sleep score, overnight HRV, RHR, avg stress, steps, active kcal, intensity minutes,
+  acute load) plus the `v_daily_wellness`, `daily_summary` and latest readiness rows as jsonb
+  (~2.2 KB per snapshot, ~5 MB a year). `slot_hour` 4…20 is the state at that local time. The
+  00:00 pass records the **previous** day's final state as `slot_hour = 24`, since the new day is
+  empty then. A missed slot (e.g. Garmin down for the whole slot) is skipped, not back-filled with
+  later data. Not back-filled for past days.
+- Exposed as `get_daily_wellness(snapshots=true)` (a `snapshots` list per day with `at`, `captured_local`
+  and the typed values), in `describe_schema` / `query_sql`, and as `latest_wellness_snapshot` in
+  `get_sync_status`. The sync run's details record `"snapshot": "<date> <HH>:00"` when one is taken.
+- Checked locally against production: one tick computed slot "2026-12-02 16:00" (UTC+60), saw the
+  wellness units fetched in that slot and wrote the snapshot; the read tool returned it as
+  `gds_reader`. That row was deleted again: it came from the old 3-hour pass's 18:20 fetch, so its
+  label would have been wrong.

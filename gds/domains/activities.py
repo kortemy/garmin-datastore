@@ -9,7 +9,7 @@ import hashlib
 from typing import Any
 
 from gds.domains import Domain, Rows, activity_domains, register
-from gds.domains._util import get, num, offset_min, parse_ts, to_int
+from gds.domains._util import dashed_uuid, get, num, offset_min, parse_ts, to_int
 from gds.source import Source
 
 PAGE = 100
@@ -288,6 +288,7 @@ def _gear(raw: Any, key: str) -> Rows:
     gear = [
         {
             "gear_pk": to_int(g.get("gearPk")),
+            "uuid": dashed_uuid(g.get("uuid")),  # same form as get_entities kind='gear'
             "name": g.get("displayName") or g.get("customMakeModel") or g.get("gearModelName"),
             "type": g.get("gearTypeName"),
         }

@@ -27,6 +27,7 @@ from gds import broker, engine, store, strava, workout_builder
 from gds.config import settings
 from gds.db import connect
 from gds.domains import activity_domains
+from gds.domains._util import dashed_uuid
 from gds.source import AuthFailed, Invalid, Source, SourceError
 from gds.tools import ToolError
 
@@ -310,14 +311,19 @@ def _num(value: Any, field_name: str, lo: float, hi: float) -> float:
     return float(value)
 
 
-def _owned(ctx: Ctx, kind: str, entity_id: str) -> dict[str, Any]:
+def _creation(ctx: Ctx, kind: str, entity_id: str) -> dict[str, Any] | None:
     """The write that created this entity, if this system created it (FR-18)."""
-    row = ctx.conn.execute(
+    return ctx.conn.execute(
         """select * from garmin.write_log
            where account_id = %s and entity_kind = %s and entity_id = %s and created_by_system and status = 'ok'
            order by id desc limit 1""",
         (ctx.acct_id, kind, str(entity_id)),
     ).fetchone()
+
+
+def _owned(ctx: Ctx, kind: str, entity_id: str) -> dict[str, Any]:
+    """Like `_creation`, but refuses entities this system didn't create or already removed."""
+    row = _creation(ctx, kind, entity_id)
     if not row:
         raise ToolError(f"{kind.replace('_', ' ').capitalize()} {entity_id} was not created by this system, so it "
                         "won't be changed or removed here. The owner can do that in Garmin Connect.")
@@ -682,16 +688,43 @@ def _gear_items(ctx: Ctx) -> list[dict[str, Any]]:
     return [r["data"] for r in rows]
 
 
-def _gear(ctx: Ctx, gear_uuid: str) -> dict[str, Any]:
-    for g in _gear_items(ctx):
-        if g.get("uuid") == gear_uuid:
-            return g
-    names = ", ".join(f"{g.get('brand', '')} {g.get('model', '')} ({g.get('uuid')})".strip() for g in _gear_items(ctx))
-    raise ToolError(f"No gear with uuid {gear_uuid!r}. Known gear: {names or 'none'}.")
-
-
 def _gear_label(g: dict[str, Any]) -> str:
-    return (g.get("name") or f"{g.get('brand', '')} {g.get('model', '')}").strip()
+    return (g.get("name") or f"{g.get('brand') or ''} {g.get('model') or ''}").strip() or str(g.get("uuid"))
+
+
+def _gear_km(g: dict[str, Any]) -> float:
+    return round(float(g.get("distanceUsedMeters") or 0) / 1000, 1)
+
+
+def _gear_line(g: dict[str, Any]) -> str:
+    status = (g.get("status") or "active").lower()
+    return f"{_gear_label(g)} ({dashed_uuid(g.get('uuid'))}, {status}, {_gear_km(g):g} km)"
+
+
+def _gear(ctx: Ctx, ref: str) -> dict[str, Any]:
+    """Gear by uuid (dashed or not) or by name: nickname, 'brand model', or a unique part of it."""
+    items = _gear_items(ctx)
+    known = "; ".join(_gear_line(g) for g in items) or "none"
+    if not isinstance(ref, str) or not ref.strip():
+        raise ToolError(f"Give a gear uuid or name. Known gear: {known}.")
+    if want := dashed_uuid(ref):
+        for g in items:
+            if dashed_uuid(g.get("uuid")) == want:
+                return g
+        raise ToolError(f"No gear with uuid {ref!r}. Known gear: {known}.")
+    text = " ".join(ref.lower().split())
+
+    def names(g: dict[str, Any]) -> list[str]:
+        return [n.lower() for n in (g.get("name"), f"{g.get('brand') or ''} {g.get('model') or ''}".strip()) if n]
+    matches = ([g for g in items if text in names(g)]
+               or [g for g in items if any(text in n for n in names(g))])
+    if len(matches) > 1:  # e.g. an old retired pair of the same model
+        matches = [g for g in matches if g.get("status") != "RETIRED"] or matches
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise ToolError(f"No gear matches {ref!r}. Known gear: {known}.")
+    raise ToolError(f"{ref!r} matches several items: {'; '.join(_gear_line(g) for g in matches)}. Use the uuid.")
 
 
 RPE_FEEL = {0: "very weak", 25: "weak", 50: "normal", 75: "strong", 100: "very strong"}
@@ -759,7 +792,7 @@ def update_activity(key: str, activity_id: int, name: str | None = None, descrip
         for op, uuid_ in (("remove", remove_gear_uuid), ("add", add_gear_uuid)):
             if uuid_:
                 g = _gear(ctx, uuid_)
-                gear_ops.append((op, uuid_))
+                gear_ops.append((op, dashed_uuid(g.get("uuid")) or uuid_))
                 changes.append(f"{op} gear {_gear_label(g)}")
         if not changes:
             raise ToolError("Nothing to change: give name, description, activity_type, rpe, feel or a gear uuid.")
@@ -833,64 +866,234 @@ def create_manual_activity(key: str, activity_type: str, start: str, duration_mi
 # ---------------------------------------------------------------- W-8 gear
 
 
-GEAR_ACTIONS = {"create", "retire", "activate", "set_defaults"}
+GEAR_ACTIONS = ("create", "retire", "activate", "delete", "set_defaults")
+GEAR_TYPES = ("SHOES", "BIKE", "OTHER")
+GEAR_V2 = "/gear-service/gear/v2"
 
 
 def manage_gear(key: str, action: str, gear_uuid: str | None = None, brand: str | None = None,
                 model: str | None = None, name: str | None = None, gear_type: str = "SHOES",
                 first_use_date: str | None = None, max_distance_km: float | None = None,
-                default_for: list[str] | None = None, dry_run: bool = False) -> dict[str, Any]:
+                default_for: list[str] | None = None, notes: str | None = None,
+                dry_run: bool = False) -> dict[str, Any]:
     inputs = locals().copy()
     inputs.pop("key")
     inputs.pop("dry_run")
     if action not in GEAR_ACTIONS:
-        raise ToolError(f"action: one of {', '.join(sorted(GEAR_ACTIONS))}")
+        raise ToolError(f"action: one of {', '.join(GEAR_ACTIONS)}")
 
     def plan(ctx: Ctx) -> Plan:
-        types = [_activity_type(ctx, k)["typeKey"] for k in (default_for or [])]
         if action == "create":
-            if not brand or not model:
-                raise ToolError("create: brand and model are required")
-            first = _day(first_use_date, ctx, "first_use_date")
-            label = name or f"{brand} {model}"
-            preview = f"Add gear {label!r} ({gear_type.upper()}: {brand} {model}), first used {first}"
-            if max_distance_km:
-                preview += f", retire at {max_distance_km:g} km"
-            if types:
-                preview += ", default for " + ", ".join(types)
-
-            def run(src: Source) -> Outcome:
-                resp = src.write("create_gear", gear_type.upper(), brand, model, label, first.isoformat(),
-                                 max_usage_distance_km=max_distance_km, activity_type_keys=types or None)
-                gid = _first(resp, "uuid")
-                return Outcome(resp, "gear", str(gid) if gid else None, first, True, resync=[("gear", "latest")],
-                               extra={"gear_uuid": gid})
-            return Plan(preview, run)
-
+            return _create_gear_plan(ctx, brand, model, name, gear_type, first_use_date, max_distance_km,
+                                     default_for, notes)
         if not gear_uuid:
-            raise ToolError(f"{action}: gear_uuid is required (see get_entities kind='gear')")
+            raise ToolError(f"{action}: gear_uuid is required: the uuid or name from get_entities kind='gear'")
         g = _gear(ctx, gear_uuid)
         if action in ("retire", "activate"):
-            status = "RETIRED" if action == "retire" else "ACTIVE"
-            if g.get("status") == status:
-                raise ToolError(f"{_gear_label(g)} is already {status.lower()}.")
-            preview = f"{action.capitalize()} gear {_gear_label(g)} (now {g.get('status', '?').lower()})"
-
-            def run(src: Source) -> Outcome:
-                resp = src.write("set_gear_status", gear_uuid, status)
-                return Outcome(resp, "gear", gear_uuid, undo={"status": g.get("status")},
-                               resync=[("gear", "latest")])
-            return Plan(preview, run)
-
+            return _gear_status_plan(g, "RETIRED" if action == "retire" else "ACTIVE")
+        if action == "delete":
+            return _delete_gear_plan(ctx, g)
+        types = [_activity_type(ctx, k)["typeKey"] for k in (default_for or [])]
+        gid = dashed_uuid(g.get("uuid"))
         preview = (f"Make {_gear_label(g)} the default gear for: {', '.join(types)}" if types
                    else f"Remove {_gear_label(g)} as default gear for all activity types")
 
         def run(src: Source) -> Outcome:
-            resp = src.write("update_gear", gear_uuid, activity_type_keys=types)
-            return Outcome(resp, "gear", gear_uuid, resync=[("gear", "latest")])
+            resp = src.write("update_gear", gid, activity_type_keys=types)
+            return Outcome(resp, "gear", gid, resync=[("gear", "latest")])
         return Plan(preview, run)
 
     return execute("manage_gear", key, inputs, plan, dry_run)
+
+
+def _create_gear_plan(ctx: Ctx, brand: str | None, model: str | None, name: str | None, gear_type: str | None,
+                      first_use_date: str | None, max_distance_km: float | None, default_for: list[str] | None,
+                      notes: str | None) -> Plan:
+    brand, model = (brand or "").strip(), (model or "").strip()
+    if not brand or not model:
+        raise ToolError("create: brand and model are required (e.g. brand 'ASICS', model 'Novablast 6')")
+    if len(brand) > 100 or len(model) > 100:
+        raise ToolError("brand / model: at most 100 characters each")
+    kind = (gear_type or "SHOES").strip().upper()
+    if kind not in GEAR_TYPES:
+        raise ToolError(f"gear_type: one of {', '.join(GEAR_TYPES)}")
+    first = _day(first_use_date, ctx, "first_use_date")
+    if first > ctx.now().date():
+        raise ToolError("first_use_date is in the future.")
+    km = _num(max_distance_km, "max_distance_km", 1, 100_000) if max_distance_km is not None else None
+    nick = (name or "").strip() or None
+    if nick and nick.lower() == f"{brand} {model}".lower():
+        nick = None  # Garmin shows brand + model when there's no nickname
+    if nick and len(nick) > 100:
+        raise ToolError("name: at most 100 characters")
+    note = (notes or "").strip() or None
+    if note and len(note) > 2000:
+        raise ToolError("notes: at most 2000 characters")
+    types = [_activity_type(ctx, k)["typeKey"] for k in (default_for or [])]
+    # The web app's "Add gear" body. Garmin rejects an empty note (400), which the library always
+    # sends, so the request is made here and `notes` / `name` are only included when given.
+    payload: dict[str, Any] = {
+        "uuid": None, "gearType": kind, "brand": brand, "model": model, "firstUseDate": first.isoformat(),
+        "maxUsageDate": None, "maxUsageDistanceMeters": round(km * 1000) if km else 0, "maxUsageDurationSeconds": 0,
+        "usageType": "DISTANCE",
+        "associatedActivityTypes": [{"activityTypeKey": t, "defaultGear": True, "preferredGear": False}
+                                    for t in types],
+    }
+    if nick:
+        payload["name"] = nick
+    if note:
+        payload["notes"] = note
+    preview = (f"Add gear {nick or f'{brand} {model}'!r} ({kind.lower()}: {brand} {model}), "
+               f"first used {first:%a %Y-%m-%d}")
+    if km:
+        preview += f", retire at {km:g} km"
+    if types:
+        preview += ", default for " + ", ".join(types)
+    if note:
+        preview += f", note {note!r}"
+    twin = [g for g in _gear_items(ctx) if g.get("status") != "RETIRED"
+            and (g.get("brand") or "").lower() == brand.lower() and (g.get("model") or "").lower() == model.lower()]
+    if twin:
+        preview += f" — note: {_gear_line(twin[0])} is already active; this adds another pair"
+
+    def run(src: Source) -> Outcome:
+        resp = src.write_api("POST", GEAR_V2, payload)
+        gid = dashed_uuid(_first(resp, "uuid"))
+        if not gid:
+            raise Unclear(f"Garmin accepted the gear but returned no uuid: {str(resp)[:300]}")
+        return Outcome(resp, "gear", gid, first, True, resync=[("gear", "latest")], extra={"gear_uuid": gid})
+    return Plan(preview, run, {"garmin_gear": payload})
+
+
+def _gear_status_plan(g: dict[str, Any], status: str, undoes: int | None = None) -> Plan:
+    gid = dashed_uuid(g.get("uuid"))
+    current = (g.get("status") or "ACTIVE").upper()
+    if current == status:
+        raise ToolError(f"{_gear_label(g)} is already {status.lower()}.")
+    used = f"{_gear_km(g):g} km over {int(g.get('numActivitiesLinked') or 0)} activities"
+    if status == "RETIRED":
+        preview = (f"Retire gear {_gear_label(g)} ({used}); its history and totals stay, and Garmin stops "
+                   "offering it for new activities")
+    else:
+        preview = f"Re-activate gear {_gear_label(g)} ({used})"
+
+    def run(src: Source) -> Outcome:
+        resp = src.write("set_gear_status", gid, status)
+        return Outcome(resp, "gear", gid, undo={"status": current}, resync=[("gear", "latest")],
+                       after=_mark_undone(undoes) if undoes else None)
+    return Plan(preview, run)
+
+
+def _delete_gear_plan(ctx: Ctx, g: dict[str, Any]) -> Plan:
+    """Delete gear: anything this system added; otherwise only gear with no activities (FR-18:
+    deleting a used pair would erase its history in Garmin, so retiring is the way to remove it)."""
+    gid = dashed_uuid(g.get("uuid"))
+    label, linked, km = _gear_label(g), int(g.get("numActivitiesLinked") or 0), _gear_km(g)
+    created = _creation(ctx, "gear", gid)
+    if created and created["undone_by"]:
+        raise ToolError(f"{label} was already removed (write {created['undone_by']}).")
+    if linked and not created:
+        raise ToolError(f"{label} is linked to {linked} activities ({km:g} km) and wasn't added by this system, so "
+                        "it won't be deleted here: that would erase its history in Garmin. Retire it instead "
+                        "(action='retire': history and totals stay, and it can be re-activated), or delete it in "
+                        "Garmin Connect.")
+    preview = f"Delete gear {label} from Garmin permanently"
+    preview += (f"; it is linked to {linked} activities ({km:g} km), which will no longer show it" if linked
+                else " (no activities linked)")
+    preview += ". This can't be undone."
+    acts = [r["activity_id"] for r in ctx.conn.execute(
+        """select activity_id from garmin.activities
+           where account_id = %s and gear @> jsonb_build_array(jsonb_build_object('uuid', %s::text))
+           order by start_utc desc limit 50""",
+        (ctx.acct_id, gid),
+    ).fetchall()]
+
+    def run(src: Source) -> Outcome:
+        resp = src.write("delete_gear", gid)
+
+        def after(conn: psycopg.Connection, write_id: int) -> None:
+            if created:
+                _mark_undone(created["id"])(conn, write_id)
+            _forget_gear(conn, ctx.acct_id, gid)
+        return Outcome(resp, "gear", gid, resync=[("gear", "latest")] + [("activity_gear", str(a)) for a in acts],
+                       after=after)
+    return Plan(preview, run)
+
+
+def _forget_gear(conn: psycopg.Connection, acct_id: uuid.UUID, gear_uuid: str) -> None:
+    """The gear list replaces its own rows on resync; the per-gear stats must be dropped explicitly."""
+    with conn.transaction():
+        conn.execute("""delete from garmin.entities where account_id = %s and kind in ('gear', 'gear_stats')
+                        and entity_id = %s""", (acct_id, gear_uuid))
+        for table in ("raw_objects", "work_units"):
+            conn.execute(f"delete from garmin.{table} where account_id = %s and domain = 'gear_stats' "  # noqa: S608
+                         "and scope_key = %s", (acct_id, gear_uuid))
+
+
+def set_activity_gear(key: str, activity_id: int, gear: list[str], dry_run: bool = False) -> dict[str, Any]:
+    """W-6: set exactly which gear an activity used (e.g. the shoes): links what's missing, unlinks the rest."""
+
+    def plan(ctx: Ctx) -> Plan:
+        if not isinstance(gear, list) or len(gear) > 5:
+            raise ToolError("gear: a list of gear uuids or names (e.g. ['Sonicblast 2']); [] removes all gear")
+        act = _activity_row(ctx, activity_id)
+        target: list[dict[str, Any]] = []
+        for ref in gear:
+            g = _gear(ctx, ref)
+            if all(dashed_uuid(t.get("uuid")) != dashed_uuid(g.get("uuid")) for t in target):
+                target.append(g)
+        return _activity_gear_plan(ctx, act, target)
+
+    return execute("set_activity_gear", key, {"activity_id": activity_id, "gear": gear}, plan, dry_run)
+
+
+def _activity_row(ctx: Ctx, activity_id: int) -> dict[str, Any]:
+    act = ctx.conn.execute(
+        """select activity_id, name, type_key, start_local, gear from garmin.activities
+           where account_id = %s and activity_id = %s""",
+        (ctx.acct_id, activity_id),
+    ).fetchone()
+    if not act:
+        raise ToolError(f"Activity {activity_id} isn't in the database (yet). Check list_activities.")
+    return act
+
+
+def _activity_gear_plan(ctx: Ctx, act: dict[str, Any], target: list[dict[str, Any]],
+                        undoes: int | None = None) -> Plan:
+    aid = int(act["activity_id"])
+    want = [dashed_uuid(g.get("uuid")) for g in target]
+    current = [x for x in (act["gear"] or []) if isinstance(x, dict)]
+    have = [dashed_uuid(x.get("uuid")) for x in current]
+    if undoes is None and None not in have and set(have) == set(want):
+        raise ToolError(f"Activity {aid} already has exactly that gear: "
+                        f"{', '.join(_gear_label(g) for g in target) or 'none'}.")
+    before = ", ".join(x.get("name") or "?" for x in current) or "no gear"
+    after_ = ", ".join(_gear_label(g) for g in target) or "no gear"
+    when = f", {act['start_local']:%a %Y-%m-%d %H:%M}" if act["start_local"] else ""
+    preview = f"Set the gear of activity {aid} ({act['name']}{when}): {before} → {after_}"
+    retired = [_gear_label(g) for g in target if g.get("status") == "RETIRED"]
+    if retired:
+        preview += f" (note: {', '.join(retired)} is retired)"
+
+    def run(src: Source) -> Outcome:
+        # Diff against Garmin's current links, not the synced copy, so nothing is left linked twice.
+        live = [u for u in (dashed_uuid(x.get("uuid")) for x in (src.call("get_activity_gear", aid) or [])
+                            if isinstance(x, dict)) if u]
+        responses: dict[str, Any] = {}
+        for u in live:
+            if u not in want:
+                responses[f"remove {u}"] = src.write("remove_gear_from_activity", u, aid)
+        for u in want:
+            if u not in live:
+                responses[f"add {u}"] = src.write("add_gear_to_activity", u, aid)
+        changed = sorted(set(live) ^ set(want))
+        day = act["start_local"].date() if act["start_local"] else None
+        return Outcome(responses, "activity", str(aid), day, False, undo={"gear_uuids": live},
+                       resync=[("activity_gear", str(aid)), ("gear", "latest")] + [("gear_stats", u) for u in changed],
+                       extra={"unlinked": [u for u in live if u not in want], "linked": [u for u in want
+                                                                                         if u not in live]},
+                       after=_mark_undone(undoes) if undoes else None)
+    return Plan(preview, run)
 
 
 # ---------------------------------------------------------------- W-9 Strava
@@ -991,7 +1194,8 @@ def _forget_activity(conn: psycopg.Connection, acct_id: uuid.UUID, activity_id: 
 
 
 UNDOABLE = {"log_weight", "log_hydration", "log_blood_pressure", "create_workout", "schedule_workout",
-            "create_manual_activity", "update_activity", "update_strava_activity"}
+            "create_manual_activity", "update_activity", "update_strava_activity", "manage_gear",
+            "set_activity_gear"}
 
 
 def undo_write(key: str, write_id: int, dry_run: bool = False) -> dict[str, Any]:
@@ -1021,6 +1225,18 @@ def undo_write(key: str, write_id: int, dry_run: bool = False) -> dict[str, Any]
                         garmin=False)
         if w["tool"] == "create_workout":
             return _delete_workout_plan(ctx, int(w["entity_id"]))
+        if w["tool"] == "manage_gear":
+            action = (w["input"] or {}).get("action")
+            if action == "create":
+                return _delete_gear_plan(ctx, _gear(ctx, w["entity_id"]))
+            if action in ("retire", "activate") and u.get("status"):
+                return _gear_status_plan(_gear(ctx, w["entity_id"]), u["status"], undoes=w["id"])
+            raise ToolError(f"manage_gear '{action}' can't be undone here"
+                            + (": deleted gear is gone from Garmin." if action == "delete"
+                               else "; call manage_gear again with the previous defaults."))
+        if w["tool"] == "set_activity_gear":
+            act = _activity_row(ctx, int(w["entity_id"]))
+            return _activity_gear_plan(ctx, act, [_gear(ctx, g) for g in u.get("gear_uuids", [])], undoes=w["id"])
 
         if w["tool"] == "log_hydration":
             day = dt.date.fromisoformat(u["date"])

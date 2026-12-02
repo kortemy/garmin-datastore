@@ -21,6 +21,7 @@ from gds import writes  # noqa: E402
 
 
 def main() -> None:
+    sys.stdout.reconfigure(encoding="utf-8")  # previews contain → and °; the Windows console is cp1252
     tool, kwargs = sys.argv[1], json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
     fn = getattr(writes, tool)
     if tool == "recent_writes":

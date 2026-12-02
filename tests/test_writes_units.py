@@ -45,6 +45,8 @@ class FakeDB:
         if s.startswith("select * from garmin.write_log where account_id = %s and idempotency_key"):
             row = self.log.get(params[1])
             return Result([row] if row else [])
+        if s.startswith("select * from garmin.write_log where account_id = %s and id = %s"):
+            return Result([r for r in self.log.values() if r["id"] == params[1]])
         if s.startswith("insert into garmin.write_log"):
             self.log[params[1]] = {"id": self.next_id, "idempotency_key": params[1], "tool": params[2],
                                    "input": params[3].obj, "status": "pending", "preview": None,
@@ -230,7 +232,8 @@ def test_body_composition_goes_through_the_fit_upload(env):
     (lambda: writes.log_blood_pressure(KEY, 80, 120, dry_run=True), "systolic"),
     (lambda: writes.log_blood_pressure(KEY, 120, 125, dry_run=True), "diastolic"),
     (lambda: writes.log_hydration(KEY, 0, dry_run=True), "ml"),
-    (lambda: writes.manage_gear(KEY, "delete", dry_run=True), "action"),
+    (lambda: writes.manage_gear(KEY, "rename", dry_run=True), "action"),
+    (lambda: writes.manage_gear(KEY, "delete", dry_run=True), "gear_uuid is required"),
 ])
 def test_validation(env, call, message):
     with pytest.raises(ToolError, match=message):
@@ -241,3 +244,143 @@ def test_first_finds_nested_ids():
     assert writes._first({"a": 1, "inner": {"workoutId": 9}}, "workoutId") == 9
     assert writes._first({"workoutScheduleId": 3, "id": 4}, "workoutScheduleId", "id") == 3
     assert writes._first(None, "x") is None
+
+
+# ---------------------------------------------------------------- gear (W-8, W-6 set_activity_gear)
+
+NOVA = "75e7fa0a-d984-4773-87ee-b2f27a993ea1"
+SONIC = "dad81db6-7cbf-4d42-8764-578a741479ea"
+NEW = "52df7f53-178a-430a-9f3a-1ef5015a14c2"
+AID = 25267080237
+
+
+def _shoe(uuid_: str, brand: str, model: str, linked: int = 0, km: float = 0, status: str = "ACTIVE"):
+    return {"uuid": uuid_, "brand": brand, "model": model, "gearType": "SHOES", "status": status,
+            "numActivitiesLinked": linked, "distanceUsedMeters": km * 1000}
+
+
+SHOES = [_shoe(NOVA, "ASICS", "Novablast 6", 38, 273.7), _shoe(SONIC, "ASICS", "Sonicblast 2", 1, 7.0)]
+
+
+def _rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{"data": g} for g in items]
+
+
+class FakeResp:
+    def __init__(self, data: Any = None, status_code: int = 200, text: str = ""):
+        self.data, self.status_code, self.text = data, status_code, text
+        self.content = b"{}" if data is not None else b""
+
+    def json(self):
+        return self.data
+
+
+def test_create_gear_posts_without_empty_notes_and_undo_deletes_it(env):
+    db, garmin = env
+    db.lookups["kind = 'gear'"] = _rows(list(SHOES))
+    garmin.responses["request"] = FakeResp({"uuid": NEW, "brand": "Mizuno", "model": "Sky Prime"})
+    out = writes.manage_gear(KEY, "create", brand="Mizuno", model="Sky Prime", first_use_date="2026-11-26",
+                             max_distance_km=500, dry_run=False)
+    assert out["gear_uuid"] == NEW and out["synced"] == [{"domain": "gear", "scope_key": "latest"}]
+    name, args, kwargs = garmin.calls[0]
+    assert name == "request" and args == ("POST", "connectapi", "/gear-service/gear/v2")
+    body = kwargs["json"]
+    # Garmin answers 400 to "notes": "" (which the library always sends); no nickname = brand + model.
+    assert "notes" not in body and "name" not in body
+    assert body["maxUsageDistanceMeters"] == 500_000 and body["gearType"] == "SHOES"
+    assert db.log[KEY]["created_by_system"] is True and db.log[KEY]["entity_id"] == NEW
+
+    db.lookups["kind = 'gear'"] = _rows(SHOES + [_shoe(NEW, "Mizuno", "Sky Prime")])
+    undo = writes.undo_write(KEY + "-u", db.log[KEY]["id"], dry_run=False)
+    assert "Delete gear Mizuno Sky Prime" in undo["written"] and "no activities linked" in undo["written"]
+    assert garmin.calls[-1] == ("delete_gear", (NEW,), {})
+    assert db.log[KEY]["undone_by"] == db.log[KEY + "-u"]["id"]
+
+
+def test_create_gear_reports_garmins_validation_message(env):
+    db, garmin = env
+    db.lookups["kind = 'gear'"] = _rows([])
+    err = GarminConnectConnectionError("API Error 400")
+    err.response = FakeResp(status_code=400, text='{"errors":["createGear.arg1.brand must not be blank"]}')
+    garmin.responses["request"] = err
+    with pytest.raises(ToolError, match="must not be blank"):
+        writes.manage_gear(KEY, "create", brand="X", model="Y", dry_run=False)
+    assert db.log[KEY]["status"] == "failed"
+
+
+def test_create_gear_flags_a_second_pair_and_keeps_notes(env):
+    db, _ = env
+    db.lookups["kind = 'gear'"] = _rows(list(SHOES))
+    out = writes.manage_gear(KEY, "create", brand="asics", model="novablast 6", name="Nova #2",
+                             notes="race pair", dry_run=True)
+    assert "already active; this adds another pair" in out["preview"]
+    assert out["garmin_gear"]["name"] == "Nova #2" and out["garmin_gear"]["notes"] == "race pair"
+
+
+def test_delete_refuses_used_gear_this_system_did_not_add(env):
+    db, _ = env
+    db.lookups["kind = 'gear'"] = _rows(list(SHOES))
+    with pytest.raises(ToolError, match="Retire it instead"):
+        writes.manage_gear(KEY, "delete", gear_uuid="Novablast 6", dry_run=True)
+    db.lookups["kind = 'gear'"] = _rows([_shoe(NEW, "Hoka", "Clifton 9")])
+    out = writes.manage_gear(KEY, "delete", gear_uuid=NEW, dry_run=True)
+    assert "no activities linked" in out["preview"] and "can't be undone" in out["preview"]
+
+
+def test_retire_by_name_and_undo_reactivates(env):
+    db, garmin = env
+    db.lookups["kind = 'gear'"] = _rows(list(SHOES))
+    out = writes.manage_gear(KEY, "retire", gear_uuid="novablast", dry_run=False)
+    assert out["written"].startswith("Retire gear ASICS Novablast 6 (273.7 km over 38 activities)")
+    assert garmin.calls[-1] == ("set_gear_status", (NOVA, "RETIRED"), {})
+    db.lookups["kind = 'gear'"] = _rows([_shoe(NOVA, "ASICS", "Novablast 6", 38, 273.7, "RETIRED")])
+    writes.undo_write(KEY + "-u", db.log[KEY]["id"], dry_run=False)
+    assert garmin.calls[-1] == ("set_gear_status", (NOVA, "ACTIVE"), {})
+    assert db.log[KEY]["undone_by"] == db.log[KEY + "-u"]["id"]
+
+
+def test_set_activity_gear_swaps_against_garmins_live_links_and_undoes(env):
+    db, garmin = env
+    db.lookups["kind = 'gear'"] = _rows(list(SHOES))
+    act = {"activity_id": AID, "name": "5k Time Trial", "type_key": "running",
+           "start_local": dt.datetime(2026, 12, 2, 12, 30), "gear": [{"uuid": NOVA, "name": "ASICS Novablast 6"}]}
+    db.lookups["start_local, gear from garmin.activities"] = [act]
+    garmin.responses["get_activity_gear"] = [{"uuid": NOVA.replace("-", "")}]  # legacy endpoint: undashed
+    out = writes.set_activity_gear(KEY, AID, ["Sonicblast 2"], dry_run=False)
+    assert out["written"] == (f"Set the gear of activity {AID} (5k Time Trial, Wed 2026-12-02 12:30): "
+                              "ASICS Novablast 6 → ASICS Sonicblast 2")
+    assert [c[:2] for c in garmin.calls] == [("get_activity_gear", (AID,)),
+                                            ("remove_gear_from_activity", (NOVA, AID)),
+                                            ("add_gear_to_activity", (SONIC, AID))]
+    assert db.log[KEY]["undo"] == {"gear_uuids": [NOVA]}
+    assert {"domain": "gear_stats", "scope_key": NOVA} in out["synced"]
+
+    act["gear"] = [{"uuid": SONIC, "name": "ASICS Sonicblast 2"}]
+    garmin.responses["get_activity_gear"] = [{"uuid": SONIC}]
+    garmin.calls.clear()
+    writes.undo_write(KEY + "-u", db.log[KEY]["id"], dry_run=False)
+    assert [c[:2] for c in garmin.calls][1:] == [("remove_gear_from_activity", (SONIC, AID)),
+                                                ("add_gear_to_activity", (NOVA, AID))]
+    assert db.log[KEY]["undone_by"] == db.log[KEY + "-u"]["id"]
+
+
+def test_set_activity_gear_refuses_a_no_op_and_ambiguous_names(env):
+    db, _ = env
+    db.lookups["kind = 'gear'"] = _rows(SHOES + [_shoe(NEW, "ASICS", "Novablast 5")])
+    db.lookups["start_local, gear from garmin.activities"] = [
+        {"activity_id": AID, "name": "Run", "type_key": "running", "start_local": None,
+         "gear": [{"uuid": NOVA, "name": "ASICS Novablast 6"}]}]
+    with pytest.raises(ToolError, match="already has exactly"):
+        writes.set_activity_gear(KEY, AID, ["asics novablast 6"], dry_run=True)
+    with pytest.raises(ToolError, match="matches several"):
+        writes.set_activity_gear(KEY, AID, ["Novablast"], dry_run=True)
+    with pytest.raises(ToolError, match="No gear matches"):
+        writes.set_activity_gear(KEY, AID, ["Pegasus"], dry_run=True)
+    assert "→ no gear" in writes.set_activity_gear(KEY, AID, [], dry_run=True)["preview"]
+
+
+def test_dashed_uuid():
+    from gds.domains._util import dashed_uuid
+    assert dashed_uuid("75E7FA0AD984477387EEB2F27A993EA1") == NOVA
+    assert dashed_uuid(NOVA) == NOVA
+    assert dashed_uuid("not-a-uuid") is None and dashed_uuid(None) is None

@@ -21,7 +21,7 @@ EXPECTED_TOOLS = {
 WRITE_TOOLS = {
     "log_weight", "create_workout", "schedule_workout", "reschedule_workout", "unschedule_workout",
     "delete_workout", "log_hydration", "log_blood_pressure", "update_activity", "create_manual_activity",
-    "manage_gear", "undo_write",
+    "manage_gear", "set_activity_gear", "undo_write",
 }
 
 
@@ -73,7 +73,7 @@ def test_legacy_connector_lists_all_tools(c, monkeypatch):
         assert props["dry_run"]["default"] is True  # FR-17: a bare call only previews
     destructive = {n for n in WRITE_TOOLS if by_name[n]["annotations"]["destructiveHint"]}
     assert destructive == {"reschedule_workout", "unschedule_workout", "delete_workout", "update_activity",
-                           "manage_gear", "undo_write"}
+                           "manage_gear", "set_activity_gear", "undo_write"}
     out = _rpc(c, "tools/call", {"name": "ping", "arguments": {"note": "test"}}, id_=3)
     assert "pong" in out["result"]["content"][0]["text"]
     assert recorded == [("mcp", "ping", {"note": "test"})]

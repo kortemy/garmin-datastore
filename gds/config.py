@@ -44,7 +44,8 @@ def settings() -> Settings:
         account_label=_opt("GDS_ACCOUNT_LABEL", "default"),
         tick_budget_s=float(_opt("GDS_TICK_BUDGET_S", "240")),
         request_interval_s=float(_opt("GDS_REQUEST_INTERVAL_S", "1.0")),
-        incremental_every_h=float(_opt("GDS_INCREMENTAL_EVERY_H", "3")),
+        # Incremental pass + wellness snapshot once per local slot of this many hours (a divisor of 24).
+        incremental_every_h=float(_opt("GDS_INCREMENTAL_EVERY_H", "4")),
         recent_window_days=int(_opt("GDS_RECENT_WINDOW_DAYS", "3")),
         resend_api_key=_opt("RESEND_API_KEY"),
         alert_email=_opt("ALERT_EMAIL"),

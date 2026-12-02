@@ -189,3 +189,86 @@ def test_sync_now_reports_a_busy_lease(monkeypatch):
     monkeypatch.setattr(engine, "run_tick", lambda *a: {"status": "skipped", "reason": "another tick is running"})
     out = engine.sync_now()
     assert out["still_queued"] == 17 and "another tick is running" in out["note"]
+
+
+# ---------------------------------------------------------------- 4-hourly slots and snapshots
+
+from zoneinfo import ZoneInfo  # noqa: E402
+
+from gds import engine  # noqa: E402
+
+BELGRADE = ZoneInfo("Europe/Belgrade")
+
+
+def _utc(*a):
+    return dt.datetime(*a, tzinfo=dt.UTC)
+
+
+@pytest.mark.parametrize("now, tz, day, hour, start", [
+    (_utc(2026, 12, 2, 7, 5), BELGRADE, "2026-12-02", 8, _utc(2026, 12, 2, 7, 0)),      # 08:05 CET
+    (_utc(2026, 12, 2, 6, 59), BELGRADE, "2026-12-02", 4, _utc(2026, 12, 2, 3, 0)),     # 07:59 → 04:00 slot
+    (_utc(2026, 12, 2, 23, 10), BELGRADE, "2026-12-02", 24, _utc(2026, 12, 2, 23, 0)),  # 00:10 → end of 12-02
+    (_utc(2026, 7, 1, 18, 30), BELGRADE, "2026-07-01", 20, _utc(2026, 7, 1, 18, 0)),    # CEST: 20:30
+    (_utc(2026, 12, 9, 13, 30), dt.timezone(dt.timedelta(hours=-5)), "2026-12-09", 8,   # Panama 08:30
+     _utc(2026, 12, 9, 13, 0)),
+])
+def test_slot_at(now, tz, day, hour, start):
+    slot = engine.slot_at(now, tz, 4)
+    assert (slot.day.isoformat(), slot.hour, slot.start_utc) == (day, hour, start)
+    assert slot.local.minute == 0 and slot.local.hour == hour % 24
+
+
+def test_slot_at_spring_forward_keeps_wall_clock_boundaries():
+    # 2026-03-29: 02:00 CET jumps to 03:00 CEST, so the 04:00 slot starts at 02:00 UTC.
+    slot = engine.slot_at(_utc(2026, 3, 29, 2, 30), BELGRADE, 4)
+    assert (slot.hour, slot.start_utc, slot.offset_min) == (4, _utc(2026, 3, 29, 2, 0), 120)
+
+
+class _Conn:
+    def __init__(self, row):
+        self.row = row
+
+    def execute(self, sql, params=()):
+        class R:
+            def fetchone(_):
+                return self.row
+        return R()
+
+
+def test_local_zone_follows_travel_but_keeps_the_home_zone_at_home(monkeypatch):
+    monkeypatch.setattr(engine.store, "load_raw", lambda *a: "Europe/Belgrade")
+    acct = {"id": None, "home_timezone": "CET"}
+    home = engine.local_zone(_Conn({"calendar_date": dt.date(2026, 12, 2), "utc_offset_min": 60}), acct)
+    assert home == BELGRADE
+    away = engine.local_zone(_Conn({"calendar_date": dt.date(2026, 12, 8), "utc_offset_min": -300}), acct)
+    assert away.utcoffset(None) == dt.timedelta(hours=-5)
+    assert engine.local_zone(_Conn(None), acct) == BELGRADE
+
+
+SLOT_START = _utc(2026, 12, 2, 7, 0)
+
+
+def _unit(domain, status="done", fetched=None, attempts=0, updated=None):
+    return {"domain": domain, "status": status, "attempts": attempts,
+            "last_fetched_at": fetched, "updated_at": updated or fetched or _utc(2026, 12, 2, 4, 0)}
+
+
+def test_snapshot_waits_for_every_wellness_domain_of_the_slot():
+    fresh = _utc(2026, 12, 2, 7, 3)
+    units = [_unit(d, fetched=fresh) for d in engine.SNAPSHOT_DOMAINS]
+    assert engine.snapshot_ready(units, SLOT_START) == (True, [])
+    waiting = units[:-1] + [_unit("training_status", "pending", fetched=_utc(2026, 12, 2, 3, 2))]
+    assert engine.snapshot_ready(waiting, SLOT_START) == (False, [])
+    # Tried in this slot and failed (backing off): don't hold the snapshot back, list it as stale.
+    failing = units[:-1] + [_unit("training_status", "pending", fetched=_utc(2026, 12, 2, 3, 2), attempts=1,
+                                  updated=_utc(2026, 12, 2, 7, 4))]
+    assert engine.snapshot_ready(failing, SLOT_START) == (True, ["training_status"])
+    missing = [u for u in units if u["domain"] != "hrv"]
+    assert engine.snapshot_ready(missing, SLOT_START) == (True, ["hrv"])
+
+
+def test_plain_makes_rows_json_ready():
+    from decimal import Decimal
+    row = {"account_id": 1, "updated_at": 2, "date": dt.date(2026, 12, 2), "acwr": Decimal("1.25"), "x": None,
+           "at": _utc(2026, 12, 2, 7, 0)}
+    assert engine._plain(row) == {"date": "2026-12-02", "acwr": 1.25, "at": "2026-12-02T07:00:00+00:00"}

@@ -88,3 +88,23 @@ class Source:
             raise Transient(f"not found: {str(e)[:200]}") from e
         except Exception as e:  # noqa: BLE001
             raise map_error(e) from e
+
+    def write_api(self, http_method: str, path: str, payload: Any = None) -> Any:
+        """A write the library has no working method for: a raw connectapi request, errors mapped
+        like `write`. Garmin's validation message (e.g. which field it rejected) is kept."""
+        self._wait()
+        self.requests += 1
+        kwargs = {"json": payload} if payload is not None else {}
+        try:
+            resp = self.client.client.request(http_method, "connectapi", path, **kwargs)
+        except GarminConnectNotFoundError as e:
+            raise Transient(f"not found: {str(e)[:200]}") from e
+        except Exception as e:  # noqa: BLE001
+            detail = getattr(getattr(e, "response", None), "text", None)
+            mapped = map_error(e)
+            if detail and isinstance(mapped, Transient):
+                mapped = Transient(f"{mapped} — {str(detail)[:300]}")
+            raise mapped from e
+        if resp is None or getattr(resp, "status_code", None) == 204 or not getattr(resp, "content", b""):
+            return None
+        return resp.json()

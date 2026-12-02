@@ -27,6 +27,16 @@ def to_int(v: Any) -> int | None:
     return int(round(v)) if v is not None else None
 
 
+def dashed_uuid(v: Any) -> str | None:
+    """Garmin's legacy gear endpoints use undashed uuids and the v2 ones dashed; compare dashed."""
+    if not isinstance(v, str):
+        return None
+    h = v.strip().lower().replace("-", "")
+    if len(h) != 32 or any(c not in "0123456789abcdef" for c in h):
+        return None
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+
+
 def parse_ts(v: Any) -> dt.datetime | None:
     """Garmin GMT timestamp: ISO string ('2026-10-14T22:00:00.0') or epoch ms → aware UTC."""
     if isinstance(v, bool) or v is None:

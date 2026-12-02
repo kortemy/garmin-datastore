@@ -2,17 +2,18 @@
 
 Syncs **all** Garmin Connect data into Supabase from a Vercel worker, and exposes it to Claude
 through an OAuth MCP connector. Read `docs/requirements.md` (what/why) and `docs/design.md`
-(how, plus per-milestone results in §15–§20) before changing anything.
+(how, plus per-milestone results in §15–§25) before changing anything.
 
-## Status (2026-10-19, after M6)
+## Status (2026-12-02)
 
 | Milestone | State |
 |---|---|
 | M0 spike, M1 daily sync, M2 activities + FIT, M3 all other domains, M4 connector read tools + OAuth | **done, live** |
 | Full history backfill (from 2025-01-01) | **complete** (100%); pg_cron keeps it current |
-| **M5 writes to Garmin** (W-1..W-8) | **live** (design §21); scheduled workout confirmed on the watch. Open: first use from Claude chat; gear create/retire/defaults not run live |
+| **M5 writes to Garmin** (W-1..W-8) | **live** (design §21); scheduled workout confirmed on the watch. Gear create/retire/delete + `set_activity_gear` live-tested (§25); gear defaults not run live |
 | M5b Strava titles & descriptions (W-9) | **live** (design §8.4, §22). Strava app 288893, authorized with `gds strava-auth`; re-run it if Strava access is revoked |
 | M6 ops & publish-readiness | **done, live** (design §23): `gds_worker` login on Vercel, `gds migrate` / `doctor`, CI + gitleaks, backup tick, README guide, forced-failure alert passed. Open: literal fresh-fork rehearsal (criterion 6) |
+| 4-hourly wellness snapshots | **live** (design §25): incremental pass per local 4 h slot → `garmin.wellness_snapshots` (insert-only, going forward) |
 | M7 cut-over from Notion | **partial**: local scheduled task + Notion sync off (design §20); Notion DB still to archive |
 
 ## Where things run
@@ -37,7 +38,7 @@ through an OAuth MCP connector. Read `docs/requirements.md` (what/why) and `docs
 
 ```powershell
 $uv = "C:\Users\korte\AppData\Local\Programs\Python\Python310\Scripts\uv.exe"
-& $uv run --python 3.12 pytest -q                 # 173 tests, no network/DB
+& $uv run --python 3.12 pytest -q                 # 191 tests, no network/DB
 & $uv run --python 3.12 python -m gds.cli doctor   # checks the whole deployment (DB, Vault, cron, app, GitHub)
 & $uv run --python 3.12 python -m gds.cli migrate --dry-run   # pending migrations (matched by version or name)
 & $uv run --python 3.12 ruff check gds tests scripts
@@ -105,7 +106,7 @@ month (fetched in 7-day chunks); the scheduled-workouts calendar takes 1-based m
 - `gds/workout_builder.py`: spec → Garmin JSON. Pace targets: **faster limit first** (Garmin's own convention,
   not the library's). Strength weights in grams.
 - Live-test with `scripts/m5_live_test.py <function> '<json kwargs>'` (real account, same code path), label
-  items `GDS TEST`, clean up with `undo_write`. Gear has no delete endpoint: don't create test gear casually.
+  items `GDS TEST`, clean up with `undo_write` (test gear: undo the create, which deletes it).
 - Deletions in Garmin don't flow through the activity index or per-id workout details; the undo/delete hooks
   drop those rows explicitly (`_forget_activity`, `_forget_workout_detail`).
 

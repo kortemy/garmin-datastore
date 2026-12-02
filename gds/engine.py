@@ -12,6 +12,7 @@ import socket
 import time
 import uuid
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -74,6 +75,65 @@ def account_today(acct: dict[str, Any]) -> dt.date:
     return dt.datetime.now(ZoneInfo(acct["home_timezone"] or "UTC")).date()
 
 
+@dataclass(frozen=True)
+class Slot:
+    """A 4-hour (GDS_INCREMENTAL_EVERY_H) block of the athlete's local day. The incremental pass runs
+    once per slot, right after it starts, and the snapshot taken then describes `day` as of `hour`
+    o'clock: 4, 8, …, 20, and 24 for the day's final state (taken just after the next midnight)."""
+
+    day: dt.date
+    hour: int
+    start_utc: dt.datetime
+    local: dt.datetime  # wall time of the slot boundary
+    offset_min: int
+
+    @property
+    def label(self) -> str:
+        return f"{self.day} {self.hour:02d}:00"
+
+
+def slot_hours() -> int:
+    h = int(settings().incremental_every_h)
+    return h if 0 < h <= 24 and 24 % h == 0 else 4
+
+
+def slot_at(now_utc: dt.datetime, tz: dt.tzinfo, every_h: int) -> Slot:
+    local = now_utc.astimezone(tz)
+    start = local.replace(hour=local.hour // every_h * every_h, minute=0, second=0, microsecond=0)
+    offset = start.utcoffset() or dt.timedelta(0)
+    day, hour = (start.date() - dt.timedelta(days=1), 24) if start.hour == 0 else (start.date(), start.hour)
+    return Slot(day, hour, start.astimezone(dt.UTC), start.replace(tzinfo=None), int(offset.total_seconds() // 60))
+
+
+def local_zone(conn: psycopg.Connection, acct: dict[str, Any]) -> dt.tzinfo:
+    """The athlete's local time: Garmin's timezone setting (else the configured one), or, while
+    travelling, the UTC offset of the latest synced day when it differs from that zone (NFR-5)."""
+    home: dt.tzinfo = dt.UTC
+    for name in (store.load_raw(conn, acct["id"], "s_user_timezone", "latest"), acct.get("home_timezone")):
+        if isinstance(name, str) and name:
+            try:
+                home = ZoneInfo(name)
+                break
+            except (KeyError, ValueError):
+                continue
+    row = conn.execute(
+        """select calendar_date, utc_offset_min from garmin.daily_summary
+           where account_id = %s and utc_offset_min is not null and calendar_date >= current_date - 3
+           order by calendar_date desc limit 1""",
+        (acct["id"],),
+    ).fetchone()
+    if row is None:
+        return home
+    seen = dt.timedelta(minutes=row["utc_offset_min"])
+    if dt.datetime.combine(row["calendar_date"], dt.time(0), tzinfo=home).utcoffset() == seen:
+        return home  # at home: keep the zone so DST changes apply mid-day
+    return dt.timezone(seen)
+
+
+def current_slot(conn: psycopg.Connection, acct: dict[str, Any]) -> Slot:
+    return slot_at(dt.datetime.now(dt.UTC), local_zone(conn, acct), slot_hours())
+
+
 def month_key(d: dt.date, shift: int = 0) -> str:
     y, m = divmod(d.year * 12 + d.month - 1 + shift, 12)
     return f"{y:04d}-{m + 1:02d}"
@@ -123,10 +183,11 @@ def _create_units(conn: psycopg.Connection, acct: dict[str, Any], start: dt.date
     return created
 
 
-def plan(conn: psycopg.Connection, acct: dict[str, Any]) -> dict[str, Any]:
+def plan(conn: psycopg.Connection, acct: dict[str, Any], slot: Slot | None = None) -> dict[str, Any]:
     """Make sure every unit exists, re-queue snapshot/range units that are due for a
-    refresh, and queue the recent window when an incremental pass is due."""
+    refresh, and queue the recent window once per local 4-hour slot (00:00, 04:00, …)."""
     s = settings()
+    slot = slot or current_slot(conn, acct)
     today = account_today(acct)
     window_start = today - dt.timedelta(days=s.recent_window_days)
     start = min(acct["backfill_start"] or window_start, window_start)
@@ -156,9 +217,7 @@ def plan(conn: psycopg.Connection, acct: dict[str, Any]) -> dict[str, Any]:
                  and (last_fetched_at is null or last_fetched_at < now() - interval '7 days')""",
             (REGISTRY["activity_index"].priority, acct["id"]),
         )
-        due = acct["last_incremental_at"] is None or (
-            dt.datetime.now(dt.UTC) - acct["last_incremental_at"] >= dt.timedelta(hours=s.incremental_every_h)
-        )
+        due = acct["last_incremental_at"] is None or acct["last_incremental_at"] < slot.start_utc
         queued = 0
         if due:
             queued = conn.execute(
@@ -170,7 +229,98 @@ def plan(conn: psycopg.Connection, acct: dict[str, Any]) -> dict[str, Any]:
                 (PRIORITY_INCREMENTAL, acct["id"], names, window_start.isoformat()),
             ).rowcount
             conn.execute("update garmin.accounts set last_incremental_at = now() where id = %s", (acct["id"],))
-    return {"units_created": created, "incremental": due, "units_requeued": queued, "units_refreshed": refreshed}
+    return {"units_created": created, "incremental": due, "units_requeued": queued, "units_refreshed": refreshed,
+            "slot": slot.label}
+
+
+# ---------------------------------------------------------------- 4-hourly wellness snapshots
+
+# Domains behind v_daily_wellness; a slot's snapshot waits until each was fetched in that slot.
+SNAPSHOT_DOMAINS = ("summary", "sleep", "hrv", "readiness", "training_status")
+
+
+def snapshot_ready(units: list[dict[str, Any]], since: dt.datetime) -> tuple[bool, list[str]]:
+    """Whether a slot's snapshot can be taken: every wellness unit of the day was fetched since the
+    slot began, or at least tried and failed (then it's listed as stale, rather than holding the
+    snapshot back until the slot is over)."""
+    by_domain = {u["domain"]: u for u in units}
+    stale = []
+    for name in SNAPSHOT_DOMAINS:
+        u = by_domain.get(name)
+        if u and u["last_fetched_at"] and u["last_fetched_at"] >= since:
+            continue
+        if u and u["status"] == "pending" and not (u["attempts"] and u["updated_at"] >= since):
+            return False, []  # still waiting for its first try in this slot
+        stale.append(name)
+    return True, stale
+
+
+def _plain(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not row:
+        return None
+    out = {}
+    for k, v in row.items():
+        if k in ("account_id", "updated_at") or v is None:
+            continue
+        if isinstance(v, Decimal):
+            v = float(v)
+        elif isinstance(v, dt.date | dt.datetime):
+            v = v.isoformat()
+        out[k] = v
+    return out
+
+
+def capture_snapshot(conn: psycopg.Connection, acct_id: uuid.UUID, slot: Slot) -> str | None:
+    """Record the day's wellness state once per slot (insert-only), after the slot's incremental
+    pass fetched it: what Body Battery, readiness, stress, steps … were at 08:00, 20:00, etc.
+    Returns the slot label when a snapshot was written."""
+    day = slot.day.isoformat()
+    if conn.execute("""select 1 from garmin.wellness_snapshots
+                       where account_id = %s and calendar_date = %s and slot_hour = %s""",
+                    (acct_id, slot.day, slot.hour)).fetchone():
+        return None
+    passed = conn.execute("select last_incremental_at from garmin.accounts where id = %s", (acct_id,)).fetchone()
+    if not passed or not passed["last_incremental_at"] or passed["last_incremental_at"] < slot.start_utc:
+        return None
+    units = conn.execute(
+        """select domain, status, attempts, last_fetched_at, updated_at from garmin.work_units
+           where account_id = %s and domain = any(%s) and scope_key = %s""",
+        (acct_id, list(SNAPSHOT_DOMAINS), day),
+    ).fetchall()
+    ready, stale = snapshot_ready(units, slot.start_utc)
+    if not ready:
+        return None
+    wellness = conn.execute("select * from garmin.v_daily_wellness where account_id = %s and date = %s",
+                            (acct_id, slot.day)).fetchone()
+    if not wellness:
+        return None  # nothing synced for that day yet (e.g. the watch hasn't synced since midnight)
+    summary = conn.execute("select * from garmin.daily_summary where account_id = %s and calendar_date = %s",
+                           (acct_id, slot.day)).fetchone() or {}
+    readiness = conn.execute(
+        """select * from garmin.training_readiness where account_id = %s and calendar_date = %s
+           order by reading_utc desc limit 1""",
+        (acct_id, slot.day),
+    ).fetchone() or {}
+    written = conn.execute(
+        """insert into garmin.wellness_snapshots (
+               account_id, calendar_date, slot_hour, slot_local, slot_start_utc, utc_offset_min,
+               body_battery, body_battery_high, body_battery_low, body_battery_charged, body_battery_drained,
+               readiness_score, readiness_level, readiness_reading_utc, readiness_morning_score,
+               sleep_score, hrv_overnight, resting_hr, avg_stress, steps, active_kcal, intensity_min, acute_load,
+               stale_domains, wellness, summary, readiness)
+           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                   %s, %s, %s, %s)
+           on conflict do nothing""",
+        (acct_id, slot.day, slot.hour, slot.local, slot.start_utc, slot.offset_min,
+         summary.get("bb_most_recent"), summary.get("bb_high"), summary.get("bb_low"), summary.get("bb_charged"),
+         summary.get("bb_drained"), readiness.get("score"), readiness.get("level"), readiness.get("reading_utc"),
+         wellness.get("readiness_morning_score"), wellness.get("sleep_score"), wellness.get("avg_overnight_hrv"),
+         wellness.get("resting_hr"), summary.get("avg_stress"), summary.get("total_steps"),
+         summary.get("active_kcal"), wellness.get("intensity_min"), wellness.get("acute_load"), stale,
+         Jsonb(_plain(wellness)), Jsonb(_plain(summary)) if summary else None,
+         Jsonb(_plain(readiness)) if readiness else None),
+    ).rowcount
+    return slot.label if written else None
 
 
 def request_resync(
@@ -397,7 +547,8 @@ def run_tick(trigger: str, budget_s: float | None = None) -> dict[str, Any]:
             else:
                 if acct["status"] == "cooldown":
                     _set_account_status(conn, acct["id"], "active", None)
-                details["plan"] = plan(conn, acct)
+                slot = current_slot(conn, acct)
+                details["plan"] = plan(conn, acct, slot)
                 client, token = broker.open_client(conn, acct["id"])
                 src = Source(client, s.request_interval_s)
                 try:
@@ -413,6 +564,12 @@ def run_tick(trigger: str, budget_s: float | None = None) -> dict[str, Any]:
                             stats.per_domain[unit["domain"]] = stats.per_domain.get(unit["domain"], 0) + 1
                 finally:
                     broker.persist_if_changed(conn, acct["id"], client, token)
+                try:
+                    if taken := capture_snapshot(conn, acct["id"], slot):
+                        details["snapshot"] = taken
+                except Exception as e:  # noqa: BLE001 - a snapshot problem must not fail the sync
+                    log.exception("snapshot failed")
+                    details["snapshot_error"] = f"{type(e).__name__}: {e}"[:300]
                 if stats.failed:
                     status = "partial"
         except AuthFailed as e:
