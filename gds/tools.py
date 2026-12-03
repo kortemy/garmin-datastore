@@ -1,8 +1,9 @@
-"""Read tools for the Claude connector (design §8.2).
+"""Read tools for the Claude connector (design §8.2, §26).
 
-Every query runs as the read-only `gds_reader` role inside a read-only transaction with a
-statement timeout, scoped to this deployment's account. Results are compact dicts with
-units in field names.
+Every query runs as the calling account's own reader login (a member of `gds_reader`) inside
+a read-only transaction with a statement timeout. Its row-level policies admit only that
+account's rows, so even free-form `query_sql` can't see another account. Results are compact
+dicts with units in field names.
 """
 
 import datetime as dt
@@ -15,12 +16,12 @@ from typing import Any
 import psycopg
 from mcp.server.mcpserver.exceptions import ToolError as MCPToolError
 
-from gds.config import settings
+from gds import accounts
 from gds.db import connect
 
 MAX_ROWS = 500
 MAX_DAYS = 400
-STATEMENT_TIMEOUT = "5s"
+STATEMENT_TIMEOUT = accounts.READER_STATEMENT_TIMEOUT
 
 
 class ToolError(MCPToolError, ValueError):
@@ -32,19 +33,19 @@ class ToolError(MCPToolError, ValueError):
 
 
 def _account_id(conn: psycopg.Connection) -> Any:
-    row = conn.execute("select id from garmin.accounts where label = %s", (settings().account_label,)).fetchone()
+    row = conn.execute("select id from garmin.accounts where label = %s", (accounts.current_label(),)).fetchone()
     if not row:
-        raise ToolError("No Garmin account is configured for this deployment.")
+        raise ToolError("No Garmin account is configured for this connection.")
     return row["id"]
 
 
 def read(sql: str, params: dict[str, Any] | None = None, limit: int = MAX_ROWS) -> list[dict[str, Any]]:
-    """Run a query as gds_reader (read-only, 5 s timeout). `%(account)s` is bound to the account."""
-    with connect() as conn:
-        conn.execute("set transaction read only")
-        acct = _account_id(conn)
-        conn.execute("set local role gds_reader")
-        conn.execute(f"set local statement_timeout = '{STATEMENT_TIMEOUT}'")
+    """Run a query as the account's reader login (read-only, 5 s timeout). `%(account)s` is
+    bound to the account the database says this login belongs to."""
+    with accounts.reader_connection() as conn:
+        acct = conn.execute("select garmin.reader_account() as id").fetchone()["id"]
+        if acct is None:
+            raise ToolError("This account's database login isn't linked; the owner must run `gds account readers`.")
         cur = conn.execute(sql, {"account": acct, **(params or {})})
         rows = cur.fetchmany(limit + 1) if cur.description else []
     if len(rows) > limit:
@@ -429,8 +430,8 @@ def describe_schema() -> dict[str, Any]:
         by_table.setdefault(c["table_name"], []).append(f"{c['column_name']} {c['data_type']}")
     return {
         "schema": "garmin",
-        "notes": "Query with the schema prefix (garmin.v_daily_wellness). Single account; no need to filter "
-                 "by account_id. Read-only, 5 s timeout, 500 rows max.",
+        "notes": "Query with the schema prefix (garmin.v_daily_wellness). Only your own account's rows are "
+                 "visible; no need to filter by account_id. Read-only, 5 s timeout, 500 rows max.",
         "tables": [{"name": n, "description": d, "columns": by_table.get(n, [])} for n, d in QUERYABLE],
     }
 

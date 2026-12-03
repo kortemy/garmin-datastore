@@ -144,9 +144,6 @@ def check_env(env: dict[str, str]) -> Iterator[Check]:
     if not env.get("WORKER_DATABASE_URL"):
         yield Check(WARN, "worker login",
                     "WORKER_DATABASE_URL not in .env: run `gds setup` (Vercel would use the admin login)")
-    if not env.get("OWNER_PASSWORD_HASH"):
-        yield Check(WARN, "connector password",
-                    "OWNER_PASSWORD_HASH not set: run `gds owner-password`, then `gds setup`")
     if not (env.get("RESEND_API_KEY") and env.get("ALERT_EMAIL")):
         yield Check(WARN, "alerts", "RESEND_API_KEY / ALERT_EMAIL not set: failures are recorded but not emailed")
 
@@ -168,7 +165,11 @@ def check_database(env: dict[str, str]) -> Iterator[Check]:
 
         yield from _check_vault(conn, env)
         yield from _check_cron(conn)
-        yield from _check_account(conn, env)
+        labels = [r[0] for r in conn.execute("select label from garmin.accounts order by created_at")]
+        if not labels:
+            yield Check(FAIL, "garmin account", "no account yet: run `gds auth`")
+        for label in labels:
+            yield from _check_account(conn, env, label)
 
 
 def _check_vault(conn: psycopg.Connection, env: dict[str, str]) -> Iterator[Check]:
@@ -217,23 +218,27 @@ def _check_cron(conn: psycopg.Connection) -> Iterator[Check]:
                     "no pg_cron tick reached the app in 30 min: check the deployment, GDS_BASE_URL and `gds setup`")
 
 
-def _check_account(conn: psycopg.Connection, env: dict[str, str]) -> Iterator[Check]:
-    label = env.get("GDS_ACCOUNT_LABEL") or "default"
+def _check_account(conn: psycopg.Connection, env: dict[str, str], label: str) -> Iterator[Check]:
     acct = conn.execute(
-        """select a.id, a.status, a.status_reason, t.access_expires_at, t.updated_at as token_updated
+        """select a.id, a.status, a.status_reason, t.access_expires_at, t.updated_at as token_updated,
+                  a.login_hash is not null
            from garmin.accounts a left join garmin.garmin_tokens t on t.account_id = a.id where a.label = %s""",
         (label,),
     ).fetchone()
-    if acct is None:
-        yield Check(FAIL, "garmin account", f"no account '{label}': run `gds auth`")
-        return
-    acct_id, status, reason, expires, token_updated = acct
+    acct_id, status, reason, expires, token_updated, has_login = acct
+    auth = f"`gds --account {label} auth`"
     if expires is None and token_updated is None:
-        yield Check(FAIL, "garmin token", "none stored: run `gds auth`")
+        yield Check(FAIL, f"{label}: garmin token", f"none stored: run {auth}")
     elif status == "needs_reauth":
-        yield Check(FAIL, "garmin token", f"rejected by Garmin ({reason}): run `gds auth`")
+        yield Check(FAIL, f"{label}: garmin token", f"rejected by Garmin ({reason}): run {auth}")
     else:
-        yield Check(OK, "garmin token", f"account '{label}' {status}; refreshed {token_updated:%Y-%m-%d %H:%M} UTC")
+        yield Check(OK, f"{label}: garmin token", f"{status}; refreshed {token_updated:%Y-%m-%d %H:%M} UTC")
+    if has_login:
+        yield Check(OK, f"{label}: login", "connector password set")
+    elif label == (env.get("GDS_ACCOUNT_LABEL") or "default") and env.get("OWNER_PASSWORD_HASH"):
+        yield Check(OK, f"{label}: login", "connector password from OWNER_PASSWORD_HASH")
+    else:
+        yield Check(WARN, f"{label}: login", f"no connector password: run `gds --account {label} owner-password`")
 
     h = conn.execute(
         """select last_success_at, now() - last_success_at as age, units_failed, units_pending, backfill_pct
@@ -241,25 +246,24 @@ def _check_account(conn: psycopg.Connection, env: dict[str, str]) -> Iterator[Ch
     if h is not None:
         last, age, failed, pending, pct = h
         if last is None:
-            yield Check(WARN, "sync", "no successful tick yet (the first few ticks plan and start the backfill)")
+            yield Check(WARN, f"{label}: sync",
+                        "no successful tick yet (the first few ticks plan and start the backfill)")
         else:
             hours = age.total_seconds() / 3600
             level = OK if hours <= 4 else WARN if hours <= 24 else FAIL
-            yield Check(level, "sync", f"last success {hours:.1f} h ago; backfill {pct or 0}%, "
-                                       f"{pending} pending, {failed} failed")
+            yield Check(level, f"{label}: sync", f"last success {hours:.1f} h ago; backfill {pct or 0}%, "
+                                                 f"{pending} pending, {failed} failed")
     alerts = conn.execute(
-        "select count(*), max(created_at) from garmin.alerts where created_at > now() - interval '7 days'").fetchone()
+        """select count(*), max(created_at) from garmin.alerts
+           where account_id = %s and created_at > now() - interval '7 days'""", (acct_id,)).fetchone()
     if alerts[0]:
-        yield Check(INFO, "alerts", f"{alerts[0]} in the last 7 days, latest {alerts[1]:%Y-%m-%d %H:%M} UTC")
+        yield Check(INFO, f"{label}: alerts", f"{alerts[0]} in the last 7 days, latest {alerts[1]:%Y-%m-%d %H:%M} UTC")
 
-    if env.get("STRAVA_CLIENT_ID"):
-        row = conn.execute("select status from garmin.strava_tokens where account_id = %s", (acct_id,)).fetchone()
-        if row is None:
-            yield Check(WARN, "strava", "STRAVA_CLIENT_ID set but not authorized: run `gds strava-auth`")
-        elif row[0] != "active":
-            yield Check(WARN, "strava", f"token {row[0]}: run `gds strava-auth`")
-        else:
-            yield Check(OK, "strava", "authorized")
+    row = conn.execute("select status from garmin.strava_tokens where account_id = %s", (acct_id,)).fetchone()
+    if row is not None and row[0] != "active":
+        yield Check(WARN, f"{label}: strava", f"token {row[0]}: run `gds --account {label} strava-auth`")
+    elif row is not None:
+        yield Check(OK, f"{label}: strava", "authorized")
 
 
 def check_worker(env: dict[str, str]) -> Iterator[Check]:
@@ -278,6 +282,45 @@ def check_worker(env: dict[str, str]) -> Iterator[Check]:
         yield Check(WARN, "worker login", f"{user} can use the vault schema; it shouldn't")
     else:
         yield Check(OK, "worker login", f"connects as {user}, reads garmin.*, no Vault access")
+
+
+def check_readers(env: dict[str, str]) -> Iterator[Check]:
+    """Each account's reader login (design §26): it connects, the database maps it to its own
+    account, it sees no other account, and it can't switch to the worker role (query_sql)."""
+    from gds.accounts import reader_url
+
+    url, key = env.get("WORKER_DATABASE_URL") or env.get("DATABASE_URL"), env.get("TOKEN_ENC_KEY")
+    if not (url and key and env.get("DATABASE_URL")):
+        return
+    try:
+        with _connect(env["DATABASE_URL"]) as conn:
+            rows = conn.execute("select id, label, reader_role from garmin.accounts order by created_at").fetchall()
+    except psycopg.Error:
+        return  # check_database already reported it
+    for acct_id, label, role in rows:
+        name = f"{label}: reader login"
+        if not role:
+            yield Check(FAIL, name, "missing: run `gds account readers`")
+            continue
+        try:
+            with _connect(reader_url(role, url, key)) as conn:
+                mapped = conn.execute("select garmin.reader_account()").fetchone()[0]
+                visible = conn.execute("select count(*) from garmin.accounts").fetchone()[0]
+                try:
+                    conn.execute("select set_config('role', 'gds_worker', true)")
+                    escaped = True
+                except psycopg.errors.InsufficientPrivilege:
+                    escaped = False
+        except psycopg.Error as e:
+            yield Check(FAIL, name, f"cannot connect: {str(e).strip().splitlines()[-1][:160]}; "
+                                    "run `gds account readers`")
+            continue
+        if mapped != acct_id or visible != 1:
+            yield Check(FAIL, name, f"maps to the wrong account or sees {visible} accounts")
+        elif escaped:
+            yield Check(FAIL, name, "can switch to the worker role: isolation is broken")
+        else:
+            yield Check(OK, name, "sees only its own account; can't switch roles")
 
 
 def check_app(env: dict[str, str]) -> Iterator[Check]:
@@ -346,7 +389,8 @@ def check_github() -> Iterator[Check]:
 def run_doctor(env: dict[str, str], emit: Callable[[Check], None]) -> bool:
     """Run every check, emitting each as it completes. True when nothing failed."""
     ok = True
-    for group in (check_env(env), check_database(env), check_worker(env), check_app(env), check_github()):
+    for group in (check_env(env), check_database(env), check_worker(env), check_readers(env), check_app(env),
+                  check_github()):
         for c in group:
             ok &= c.level != FAIL
             emit(c)

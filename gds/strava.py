@@ -28,11 +28,40 @@ REFRESH_MARGIN = dt.timedelta(minutes=20)
 MATCH_WINDOW = dt.timedelta(minutes=2)
 HEADERS = {"User-Agent": "garmin-datastore/1.0"}
 _AAD = b"gds-strava-token-v1"
+_APP_AAD = b"gds-strava-app-v1"
 
 
 def configured() -> bool:
+    """The deployment's own Strava app (STRAVA_CLIENT_ID / _SECRET); it also decides whether the
+    update_strava_activity tool is offered."""
     s = settings()
     return bool(s.strava_client_id and s.strava_client_secret)
+
+
+# ---------------------------------------------------------------- apps (one per account, optional)
+
+
+def app_credentials(conn: psycopg.Connection | None, acct: uuid.UUID | None) -> tuple[str, str] | None:
+    """(client_id, client_secret): the account's own Strava app if it has one (a new Strava app
+    connects a single athlete), else the deployment's."""
+    if conn is not None and acct is not None:
+        row = conn.execute("select client_id, ciphertext, nonce from garmin.strava_apps where account_id = %s",
+                           (acct,)).fetchone()
+        if row:
+            secret = crypto.decrypt(bytes(row["ciphertext"]), bytes(row["nonce"]), settings().token_enc_key, _APP_AAD)
+            return row["client_id"], secret
+    s = settings()
+    return (s.strava_client_id, s.strava_client_secret) if configured() else None
+
+
+def save_app(conn: psycopg.Connection, acct: uuid.UUID, client_id: str, client_secret: str) -> None:
+    ciphertext, nonce = crypto.encrypt(client_secret, settings().token_enc_key, _APP_AAD)
+    conn.execute(
+        """insert into garmin.strava_apps (account_id, client_id, ciphertext, nonce) values (%s, %s, %s, %s)
+           on conflict (account_id) do update set client_id = excluded.client_id, ciphertext = excluded.ciphertext,
+             nonce = excluded.nonce, updated_at = now()""",
+        (acct, client_id, ciphertext, nonce),
+    )
 
 
 # ---------------------------------------------------------------- tokens
@@ -55,15 +84,15 @@ def save_token(conn: psycopg.Connection, acct: uuid.UUID, token: dict[str, Any])
     )
 
 
-def _post_token(data: dict[str, str]) -> httpx.Response:
-    s = settings()
+def _post_token(app: tuple[str, str], data: dict[str, str]) -> httpx.Response:
+    client_id, client_secret = app
     return httpx.post(f"{OAUTH}/token", headers=HEADERS, timeout=20,
-                      data={"client_id": s.strava_client_id, "client_secret": s.strava_client_secret, **data})
+                      data={"client_id": client_id, "client_secret": client_secret, **data})
 
 
-def exchange_code(code: str) -> dict[str, Any]:
+def exchange_code(app: tuple[str, str], code: str) -> dict[str, Any]:
     """Authorization code → token (used once by `gds strava-auth`)."""
-    r = _post_token({"code": code, "grant_type": "authorization_code"})
+    r = _post_token(app, {"code": code, "grant_type": "authorization_code"})
     if r.status_code != 200:
         raise RuntimeError(f"Strava refused the authorization code: HTTP {r.status_code} {r.text[:300]}")
     return r.json()
@@ -81,8 +110,9 @@ def _needs_reauth(conn: psycopg.Connection, acct: uuid.UUID, why: str) -> ToolEr
 
 def access_token(conn: psycopg.Connection, acct: uuid.UUID) -> str:
     """A Strava access token valid for ≥ 20 min, refreshing it under a row lock if needed."""
-    if not configured():
-        raise ToolError("Strava isn't set up for this deployment (STRAVA_CLIENT_ID / STRAVA_CLIENT_SECRET).")
+    app = app_credentials(conn, acct)
+    if app is None:
+        raise ToolError("Strava isn't set up for this account (no Strava app; the owner runs `gds strava-auth`).")
     rejected = None
     with conn.transaction():
         token = _locked_token(conn, acct)
@@ -90,7 +120,7 @@ def access_token(conn: psycopg.Connection, acct: uuid.UUID) -> str:
         if expires - dt.datetime.now(dt.UTC) >= REFRESH_MARGIN:
             return token["access_token"]
         try:
-            r = _post_token({"grant_type": "refresh_token", "refresh_token": token["refresh_token"]})
+            r = _post_token(app, {"grant_type": "refresh_token", "refresh_token": token["refresh_token"]})
         except httpx.HTTPError as e:
             raise ToolError(f"Couldn't reach Strava to refresh its token ({type(e).__name__}); nothing was written.") \
                 from e
@@ -193,7 +223,7 @@ def find_activity(client: StravaClient, start_utc: dt.datetime, garmin_id: int) 
     return pick_match(client.activities_between(start_utc - window, start_utc + window), start_utc, garmin_id)
 
 
-def authorize_url(redirect_uri: str, state: str) -> str:
-    q = httpx.QueryParams({"client_id": settings().strava_client_id, "redirect_uri": redirect_uri,
+def authorize_url(client_id: str, redirect_uri: str, state: str) -> str:
+    q = httpx.QueryParams({"client_id": client_id, "redirect_uri": redirect_uri,
                            "response_type": "code", "approval_prompt": "force", "scope": SCOPES, "state": state})
     return f"{OAUTH}/authorize?{q}"

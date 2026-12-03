@@ -169,11 +169,12 @@ def test_sync_now_queues_fresh_units_and_runs_a_short_tick(monkeypatch):
     queued, ticks = [], []
     monkeypatch.setattr(engine, "connect", connect)
     monkeypatch.setattr(engine, "queue_fresh", lambda conn, a, days: queued.append(days) or 17)
-    monkeypatch.setattr(engine, "run_tick", lambda trigger, budget: ticks.append((trigger, budget)) or {
+    monkeypatch.setattr(engine, "run_tick", lambda trigger, budget, label: ticks.append((trigger, budget, label)) or {
         "status": "ok", "error": None, "done": 12, "unchanged": 4, "empty": 1, "failed": 0})
-    out = engine.sync_now(days=30)
+    with engine.accounts.use("anna"):
+        out = engine.sync_now(days=30)
     assert queued == [7]  # clamped
-    assert ticks == [(engine.SYNC_NOW_TRIGGER, engine.SYNC_NOW_BUDGET_S)]
+    assert ticks == [(engine.SYNC_NOW_TRIGGER, engine.SYNC_NOW_BUDGET_S, "anna")]  # the caller's account
     assert out == {"status": "ok", "queued_units": 17, "fetched_units": 17, "failed_units": 0, "still_queued": 0,
                    "latest_activities": latest}
 

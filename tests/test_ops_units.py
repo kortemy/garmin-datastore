@@ -95,5 +95,6 @@ def test_env_check_flags_placeholders_and_missing_optionals():
            "TOKEN_ENC_KEY": "k", "TICK_SECRET": "t", "MCP_PATH_SECRET": "m", "GDS_BASE_URL": "https://x.example"}
     checks = list(ops.check_env(env))
     assert checks[0].level == ops.FAIL and "DATABASE_URL" in checks[0].detail
-    assert {c.name for c in checks if c.level == ops.WARN} == {"worker login", "connector password", "alerts"}
+    # the connector password is per account now, checked with the database (_check_account)
+    assert {c.name for c in checks if c.level == ops.WARN} == {"worker login", "alerts"}
     assert all("t" != c.detail for c in checks)  # never echoes values

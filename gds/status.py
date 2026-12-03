@@ -2,14 +2,14 @@
 
 from typing import Any
 
-from gds.config import settings
+from gds import accounts
 from gds.db import connect
 
 
 def sync_status() -> dict[str, Any]:
     with connect() as conn:
         health = conn.execute(
-            "select * from garmin.v_sync_health where label = %s", (settings().account_label,)
+            "select * from garmin.v_sync_health where label = %s", (accounts.current_label(),)
         ).fetchone()
         if not health:
             return {"status": "no account configured"}

@@ -4,9 +4,11 @@ Connector URL: {GDS_BASE_URL}/mcp (OAuth 2.1). The legacy secret-path URL
 (/s/<MCP_PATH_SECRET>/mcp, no OAuth) is off unless LEGACY_SECRET_CONNECTOR=1.
 """
 
+import functools
 import hmac
 import os
 import time
+from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
@@ -18,7 +20,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 
-from gds import alerts, engine, oauth, spike, status, strava, tools, workout_builder, writes
+from gds import accounts, alerts, engine, oauth, spike, status, strava, tools, workout_builder, writes
 from gds.config import settings
 from gds.db import connect
 
@@ -44,8 +46,25 @@ CONFIRM = ("Changes Garmin: call with dry_run=true first, show the user the prev
            "one to retry.")
 
 
-def build_server(**auth_kwargs: Any) -> MCPServer:
+def _scoped(register: Callable[..., Any], resolve_account: Callable[[], str]) -> Callable[..., Any]:
+    """`mcp.tool`, with every tool running inside its account (gds.accounts.use): the OAuth
+    server takes the account from the caller's token and fails closed without one."""
+    def tool(*args: Any, **kwargs: Any) -> Callable[[Callable[..., Any]], Any]:
+        decorate = register(*args, **kwargs)
+
+        def wrap(fn: Callable[..., Any]) -> Any:
+            @functools.wraps(fn)
+            def run(*a: Any, **k: Any) -> Any:
+                with accounts.use(resolve_account()):
+                    return fn(*a, **k)
+            return decorate(run)
+        return wrap
+    return tool
+
+
+def build_server(resolve_account: Callable[[], str], **auth_kwargs: Any) -> MCPServer:
     mcp = MCPServer("garmin-datastore", instructions=INSTRUCTIONS, **auth_kwargs)
+    mcp.tool = _scoped(mcp.tool, resolve_account)  # every @mcp.tool below, the write tools included
 
     @mcp.tool(annotations=READ)
     def ping(note: str = "") -> str:
@@ -155,7 +174,9 @@ def build_server(**auth_kwargs: Any) -> MCPServer:
         activity / today's data now", use sync_now."""
         with connect() as conn:
             acct = conn.execute("select id from garmin.accounts where label = %s",
-                                (settings().account_label,)).fetchone()
+                                (accounts.current_label(),)).fetchone()
+            if not acct:
+                raise tools.ToolError("No Garmin account is configured for this connection.")
             return {"queued_units": engine.request_resync(conn, acct["id"], domain, start, end)}
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True,
@@ -336,6 +357,7 @@ servers: list[MCPServer] = []
 oauth_app = None
 if _base_url:
     oauth_mcp = build_server(
+        accounts.label_from_token,  # the account the caller signed in to (fails closed)
         auth_server_provider=oauth.DbOAuthProvider(_base_url),
         auth=AuthSettings(
             issuer_url=_base_url,
@@ -351,7 +373,7 @@ if _base_url:
 _legacy_secret = os.environ.get("MCP_PATH_SECRET", "").strip()
 legacy_app = None
 if _legacy_secret and os.environ.get("LEGACY_SECRET_CONNECTOR", "0") == "1":
-    legacy_mcp = build_server()
+    legacy_mcp = build_server(lambda: settings().account_label)  # no sign-in: this deployment's account
     servers.append(legacy_mcp)
     legacy_app = _http_app(legacy_mcp)
 
@@ -377,15 +399,37 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def _label(account: str | None) -> str:
+    if not account:
+        return settings().account_label
+    try:
+        return accounts.valid_label(account)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 class TickBody(BaseModel):
     source: str = "manual"
+    account: str | None = None  # label; default: GDS_ACCOUNT_LABEL
 
 
 @app.post("/api/tick")
 def tick(body: TickBody, x_gds_secret: str | None = Header(default=None)) -> dict[str, Any]:
-    """Called every 10 min by Supabase pg_cron (fire-and-forget) and by the GitHub backup."""
+    """Called every 10 min by Supabase pg_cron (fire-and-forget, one request per account) and by
+    the GitHub backup."""
     _check_secret(x_gds_secret)
-    return engine.run_tick(trigger=body.source[:40])
+    return engine.run_tick(trigger=body.source[:40], label=_label(body.account))
+
+
+@app.post("/api/accounts")
+def account_labels(x_gds_secret: str | None = Header(default=None)) -> dict[str, Any]:
+    """Labels of the accounts that sync (have a Garmin token): the backup tick ticks each."""
+    _check_secret(x_gds_secret)
+    with connect() as conn:
+        rows = conn.execute("""select a.label from garmin.accounts a
+                               where exists (select 1 from garmin.garmin_tokens t where t.account_id = a.id)
+                               order by a.created_at""").fetchall()
+    return {"accounts": [r["label"] for r in rows]}
 
 
 @app.post("/api/alerts/test")
@@ -403,20 +447,20 @@ class SyncBody(BaseModel):
     domain: str | None = None
     start: str | None = None  # YYYY-MM-DD
     end: str | None = None
+    account: str | None = None  # label; default: GDS_ACCOUNT_LABEL
 
 
 @app.post("/api/sync")
 def sync(body: SyncBody, x_gds_secret: str | None = Header(default=None)) -> dict[str, Any]:
     """FR-9: re-queue matching units at top priority, then run a tick right away."""
     _check_secret(x_gds_secret)
+    label = _label(body.account)
     with connect() as conn:
-        acct = conn.execute(
-            "select id from garmin.accounts where label = %s", (settings().account_label,)
-        ).fetchone()
+        acct = conn.execute("select id from garmin.accounts where label = %s", (label,)).fetchone()
         if not acct:
             raise HTTPException(status_code=404, detail="no account")
         queued = engine.request_resync(conn, acct["id"], body.domain, body.start, body.end)
-    return {"queued": queued, "tick": engine.run_tick(trigger="manual_sync")}
+    return {"queued": queued, "tick": engine.run_tick(trigger="manual_sync", label=label)}
 
 
 # ---------------------------------------------------------------- OAuth owner login
@@ -432,11 +476,13 @@ def oauth_login_form(request: str) -> HTMLResponse:
 
 
 @app.post("/oauth/login")
-def oauth_login_submit(request: str = Form(...), password: str = Form(...)):
-    redirect, error = oauth.complete_login(request, password, os.environ.get("OWNER_PASSWORD_HASH", ""))
+def oauth_login_submit(request: str = Form(...), password: str = Form(...), account: str = Form("")):
+    redirect, error = oauth.complete_login(request, account, password, settings().account_label,
+                                           os.environ.get("OWNER_PASSWORD_HASH", ""))
     if error:
         pending = oauth.pending_request(request)
-        return HTMLResponse(oauth.login_page(request, pending["client_name"] if pending else None, error), 400)
+        return HTMLResponse(oauth.login_page(request, pending["client_name"] if pending else None, error,
+                                             account[:40]), 400)
     return RedirectResponse(redirect, status_code=302)
 
 

@@ -3,12 +3,17 @@
     uv run python -m gds.cli migrate  # apply supabase/migrations to the database
     uv run python -m gds.cli setup    # secrets: .env, worker login, Vercel env, Supabase Vault, GitHub
     uv run python -m gds.cli auth     # one-time Garmin login, stores an encrypted token
+    uv run python -m gds.cli owner-password   # an account's connector password
     uv run python -m gds.cli doctor   # check every part of the deployment
     uv run python -m gds.cli strava-auth  # optional: one-time Strava authorization (W-9)
+    uv run python -m gds.cli account list     # the accounts this datastore syncs (design §26)
     uv run python -m gds.cli tick             # one sync tick on this machine
     uv run python -m gds.cli sync-now         # fetch the newest activities + today's data right away
     uv run python -m gds.cli call tick        # POST to the deployed app (GDS_BASE_URL)
     uv run python -m gds.cli connector-url    # Claude connector URL (OAuth)
+
+Commands that act on one account take `--account LABEL` before the command
+(`gds --account anna auth`); without it they use GDS_ACCOUNT_LABEL from .env ("default").
 
 Secrets are typed into hidden prompts or generated locally. They are never printed.
 """
@@ -129,6 +134,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         for k in optional:
             _vault_upsert(conn, OPTIONAL_VARS[k], env[k], f"garmin-datastore {k}")
     print("ok" + (f" (+ {', '.join(optional)})" if optional else ""))
+    _refresh_readers(url, env["TOKEN_ENC_KEY"])
     if not base:
         print("  GDS_BASE_URL isn't set yet, so the scheduler has no URL to call. After your first deploy,\n"
               "  put the production URL in .env and run setup again.")
@@ -222,25 +228,30 @@ def cmd_auth(args: argparse.Namespace) -> None:
     load_env_into_process()
     from garminconnect import Garmin
 
-    from gds import tokens
+    from gds import accounts, tokens
     from gds.config import settings
     from gds.db import connect
 
     # A fresh login gives the cloud its own token family, separate from
     # ~/.garminconnect used by the local garmin-connect-mcp (design §7.2).
     os.environ.pop("GARMINTOKENS", None)
-    print("\nGarmin Connect login. Your password is used once and never stored.")
+    label = settings().account_label
+    print(f"\nGarmin Connect login for account '{label}'. The password is used once and never stored.")
     email = input("Garmin email: ").strip()
     password = getpass.getpass("Garmin password (hidden): ")
 
-    g = Garmin(email=email, password=password)
+    def mfa() -> str:
+        return input("Garmin sent a verification code (email or authenticator). Code: ").strip()
+
+    g = Garmin(email=email, password=password, prompt_mfa=mfa)
     g.login()
     token_json = g.client.dumps()
     del password
 
     with connect() as conn:
-        acct = tokens.ensure_account(conn, settings().account_label)
+        acct = tokens.ensure_account(conn, label)
         tokens.save(conn, acct, token_json, event="login")
+        accounts.ensure_reader(conn, acct)  # the read tools' database login for this account
         since = conn.execute(
             "update garmin.accounts set backfill_start = coalesce(%s::date, backfill_start, %s::date) where id = %s "
             "returning backfill_start",
@@ -280,30 +291,45 @@ def cmd_backfill(args: argparse.Namespace) -> None:
           "The next ticks fetch the missing days (about 200 work units per tick).")
 
 
-def cmd_strava_auth(_: argparse.Namespace) -> None:
+def cmd_strava_auth(args: argparse.Namespace) -> None:
     """One-time Strava authorization for W-9 (design §8.4). Asks for the API app's client id
     and secret if .env lacks them (secret hidden), opens Strava's consent page, and catches the
-    redirect on a one-shot local listener. The token is stored encrypted in the database."""
+    redirect on a one-shot local listener. The token is stored encrypted in the database.
+
+    --own-app: the account brings its own Strava API app (a new Strava app connects one athlete
+    only); its client id and secret are stored encrypted for that account (design §26)."""
     import time
     import urllib.parse
     import webbrowser
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    env = read_env()
-    changed = False
-    if not env.get("STRAVA_CLIENT_ID"):
-        env["STRAVA_CLIENT_ID"] = input("Strava Client ID (from strava.com/settings/api): ").strip()
-        changed = True
-    if not env.get("STRAVA_CLIENT_SECRET"):
-        env["STRAVA_CLIENT_SECRET"] = getpass.getpass("Strava Client Secret (hidden): ").strip()
-        changed = True
-    if changed:
-        write_env(env)
-        print("Saved the Strava app credentials to .env.")
+    if not args.own_app:
+        env = read_env()
+        changed = False
+        if not env.get("STRAVA_CLIENT_ID"):
+            env["STRAVA_CLIENT_ID"] = input("Strava Client ID (from strava.com/settings/api): ").strip()
+            changed = True
+        if not env.get("STRAVA_CLIENT_SECRET"):
+            env["STRAVA_CLIENT_SECRET"] = getpass.getpass("Strava Client Secret (hidden): ").strip()
+            changed = True
+        if changed:
+            write_env(env)
+            print("Saved the Strava app credentials to .env.")
     load_env_into_process()
     from gds import strava, tokens
     from gds.config import settings
     from gds.db import connect
+
+    with connect() as conn:
+        acct = tokens.account_id(conn, settings().account_label)
+        if args.own_app:
+            print(f"Strava API app of account '{settings().account_label}' (strava.com/settings/api, "
+                  "Authorization Callback Domain: localhost).")
+            client_id = input("Its Client ID: ").strip()
+            strava.save_app(conn, acct, client_id, getpass.getpass("Its Client Secret (hidden): ").strip())
+        app = strava.app_credentials(conn, acct)
+    if app is None:
+        sys.exit("No Strava app: set STRAVA_CLIENT_ID / STRAVA_CLIENT_SECRET, or run with --own-app.")
 
     state = secrets.token_urlsafe(16)
     result: dict[str, str] = {}
@@ -330,8 +356,9 @@ def cmd_strava_auth(_: argparse.Namespace) -> None:
     server = HTTPServer(("127.0.0.1", 0), Callback)  # Strava always allows localhost redirects
     server.timeout = 5
     redirect = f"http://127.0.0.1:{server.server_port}/strava/callback"
-    url = strava.authorize_url(redirect, state)
-    print("\nOpening Strava in your browser. Approve both permissions (view and edit activities).")
+    url = strava.authorize_url(app[0], redirect, state)
+    print("\nOpening Strava in your browser. Log in as the athlete of account "
+          f"'{settings().account_label}' and approve both permissions (view and edit activities).")
     print(f"If it doesn't open, visit:\n  {url}\n")
     webbrowser.open(url)
     deadline = time.monotonic() + 300
@@ -351,14 +378,16 @@ def cmd_strava_auth(_: argparse.Namespace) -> None:
         sys.exit(f"Strava granted {', '.join(sorted(granted)) or 'nothing'}; missing {', '.join(sorted(missing))}. "
                  "Run strava-auth again and leave both activity boxes ticked.")
 
-    token = strava.exchange_code(result["code"])
+    token = strava.exchange_code(app, result["code"])
     token["scope"] = result["scope"]
     with connect() as conn:
-        acct = tokens.account_id(conn, settings().account_label)
         strava.save_token(conn, acct, token)
     athlete = (token.get("athlete") or {}).get("id")
     print(f"Strava authorized (athlete {athlete}). Token stored encrypted.")
-    print("Next: uv run python -m gds.cli setup   (pushes STRAVA_CLIENT_ID / _SECRET to Vercel), then deploy.")
+    if args.own_app:
+        print("Takes effect right away (the deployment offers the Strava tool when STRAVA_CLIENT_ID is set on Vercel).")
+    else:
+        print("Next: uv run python -m gds.cli setup   (pushes STRAVA_CLIENT_ID / _SECRET to Vercel), then deploy.")
 
 
 def _base_url(args: argparse.Namespace) -> str:
@@ -376,9 +405,12 @@ def cmd_call(args: argparse.Namespace) -> None:
 
     load_env_into_process()  # also provides GDS_BASE_URL
     url = f"{_base_url(args)}/api/{args.path.lstrip('/')}"
+    body = json.loads(args.body or "{}")
+    if args.account and isinstance(body, dict):  # `gds --account anna call tick` ticks that account
+        body.setdefault("account", args.account)
     req = urllib.request.Request(
         url,
-        data=(args.body or "{}").encode(),
+        data=json.dumps(body).encode(),
         method="POST",
         headers={"Content-Type": "application/json", "X-GDS-Secret": os.environ["TICK_SECRET"]},
     )
@@ -390,20 +422,26 @@ def cmd_call(args: argparse.Namespace) -> None:
 
 
 def cmd_owner_password(_: argparse.Namespace) -> None:
-    """Set the password that authorizes Claude (or any MCP client) to connect. Only its
-    scrypt hash is stored (OWNER_PASSWORD_HASH in .env); run `setup` to push it to Vercel."""
+    """Set the password that authorizes Claude (or any MCP client) to connect to one account's
+    data. Only its scrypt hash is stored (garmin.accounts.login_hash). The person who uses the
+    account types it, at the connector sign-in together with the account name."""
+    load_env_into_process()
+    from gds import tokens
+    from gds.config import settings
+    from gds.db import connect
     from gds.oauth import hash_password
 
-    print("\nOwner password for the Claude connector (12+ characters). Input is hidden.")
-    first = getpass.getpass("New owner password: ")
+    label = settings().account_label
+    print(f"\nConnector password for account '{label}' (12+ characters). Input is hidden.")
+    first = getpass.getpass("New password: ")
     if len(first) < 12:
         sys.exit("Too short: use at least 12 characters.")
     if getpass.getpass("Repeat: ") != first:
         sys.exit("The two entries don't match.")
-    env = read_env()
-    env["OWNER_PASSWORD_HASH"] = hash_password(first)
-    write_env(env)
-    print("Saved the hash to .env. Next: uv run python -m gds.cli setup   (pushes it to Vercel)")
+    with connect() as conn:
+        acct = tokens.ensure_account(conn, label)
+        conn.execute("update garmin.accounts set login_hash = %s where id = %s", (hash_password(first), acct))
+    print(f"Saved (takes effect right away). Sign in at the connector with account '{label}' and this password.")
 
 
 def cmd_tick(args: argparse.Namespace) -> None:
@@ -443,6 +481,77 @@ def cmd_renormalize(args: argparse.Namespace) -> None:
             print(name, engine.renormalize(conn, acct["id"], name))
 
 
+def _refresh_readers(url: str, key: str) -> None:
+    """Create or refresh every account's reader login (design §26). Idempotent."""
+    import psycopg
+
+    from gds import accounts
+
+    with psycopg.connect(url, prepare_threshold=None) as conn:
+        ids = [r[0] for r in conn.execute("select id from garmin.accounts order by created_at")]
+        for acct in ids:
+            accounts.ensure_reader(conn, acct, key)
+    print(f"Reader logins ready for {len(ids)} account(s).")
+
+
+def cmd_account(args: argparse.Namespace) -> None:
+    """The accounts one deployment serves (design §26). Each has its own Garmin token, connector
+    password, reader login and optional alert email; the read and write tools of a connector
+    session only ever see the account it signed in to."""
+    load_env_into_process()
+    from gds import accounts, tokens
+    from gds.db import connect
+
+    if args.action == "readers":
+        _refresh_readers(os.environ["DATABASE_URL"], os.environ["TOKEN_ENC_KEY"])
+        return
+    if args.action == "add":
+        try:
+            label = accounts.valid_label(args.label or "")
+        except ValueError as e:
+            sys.exit(str(e))
+        with connect() as conn:
+            acct = tokens.ensure_account(conn, label)
+            accounts.ensure_reader(conn, acct)
+            if args.alert_email is not None:
+                conn.execute("update garmin.accounts set alert_email = nullif(%s, '') where id = %s",
+                             (args.alert_email.strip(), acct))
+        print(f"Account '{label}' is ready. Next, with the person who owns it typing:\n"
+              f"  uv run python -m gds.cli --account {label} auth             (their Garmin login)\n"
+              f"  uv run python -m gds.cli --account {label} owner-password   (their connector password)\n"
+              "Syncing starts with the next scheduled tick after `auth`.")
+        return
+    with connect() as conn:  # list
+        rows = conn.execute(
+            """select a.label, a.status, a.backfill_start, a.login_hash is not null as has_login,
+                      a.reader_role is not null as has_reader, a.alert_email is not null as has_alert_email,
+                      exists (select 1 from garmin.garmin_tokens t where t.account_id = a.id) as has_token,
+                      exists (select 1 from garmin.strava_tokens s where s.account_id = a.id) as has_strava,
+                      h.last_success_at, h.backfill_pct
+               from garmin.accounts a left join garmin.v_sync_health h on h.account_id = a.id
+               order by a.created_at""").fetchall()
+    default = os.environ.get("GDS_ACCOUNT_LABEL") or "default"
+    env_login = bool(os.environ.get("OWNER_PASSWORD_HASH"))
+    print(f"{'account':<16} {'status':<13} {'garmin':<7} {'login':<6} {'reader':<7} {'strava':<7} "
+          f"{'alerts':<7} last sync")
+    for r in rows:
+        login = "yes" if r["has_login"] else "env" if (r["label"] == default and env_login) else "no"
+        last = f"{r['last_success_at']:%Y-%m-%d %H:%M} UTC, backfill {r['backfill_pct'] or 0}%" \
+            if r["last_success_at"] else "never"
+        print(f"{r['label']:<16} {r['status']:<13} {'yes' if r['has_token'] else 'no':<7} {login:<6} "
+              f"{'yes' if r['has_reader'] else 'no':<7} {'yes' if r['has_strava'] else 'no':<7} "
+              f"{'own' if r['has_alert_email'] else '-':<7} {last}")
+
+
+def _account_arg(value: str) -> str:
+    from gds.accounts import valid_label
+
+    try:
+        return valid_label(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from e
+
+
 def cmd_connector_url(args: argparse.Namespace) -> None:
     load_env_into_process()
     if args.legacy:  # only served with LEGACY_SECRET_CONNECTOR=1
@@ -453,6 +562,8 @@ def cmd_connector_url(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="gds")
+    parser.add_argument("--account", type=_account_arg, default=None,
+                        help="the account to act on (default: GDS_ACCOUNT_LABEL in .env)")
     sub = parser.add_subparsers(dest="command", required=True)
     p_setup = sub.add_parser("setup", help="create secrets and push them to Vercel + Supabase Vault")
     p_setup.add_argument("--project", default="garmin-datastore", help="Vercel project name")
@@ -470,13 +581,21 @@ def main() -> None:
     p_back = sub.add_parser("backfill", help="change how far back history is synced")
     p_back.add_argument("--since", type=_iso_date, required=True, help="YYYY-MM-DD")
     p_back.set_defaults(func=cmd_backfill)
-    sub.add_parser("strava-auth", help="one-time Strava authorization (W-9)").set_defaults(func=cmd_strava_auth)
+    p_strava = sub.add_parser("strava-auth", help="one-time Strava authorization (W-9)")
+    p_strava.add_argument("--own-app", action="store_true",
+                          help="this account uses its own Strava API app (asks for its client id and secret)")
+    p_strava.set_defaults(func=cmd_strava_auth)
+    p_acct = sub.add_parser("account", help="list or add accounts, refresh their reader logins")
+    p_acct.add_argument("action", choices=["list", "add", "readers"])
+    p_acct.add_argument("label", nargs="?", help="with add: the new account's label (a-z, 0-9, _)")
+    p_acct.add_argument("--alert-email", default=None, help="with add: also email this account's alerts here")
+    p_acct.set_defaults(func=cmd_account)
     p_call = sub.add_parser("call", help="POST to a protected endpoint, e.g. `call spike/garmin`")
     p_call.add_argument("path")
     p_call.add_argument("--body", default=None, help="JSON body")
     p_call.add_argument("--base", default=None, help="deployed app URL (or GDS_BASE_URL)")
     p_call.set_defaults(func=cmd_call)
-    sub.add_parser("owner-password", help="set the connector owner password (stores a hash)").set_defaults(
+    sub.add_parser("owner-password", help="set an account's connector password (stores a hash)").set_defaults(
         func=cmd_owner_password)
     p_tick = sub.add_parser("tick", help="run one sync tick locally")
     p_tick.add_argument("--trigger", default="local_cli")
@@ -492,6 +611,8 @@ def main() -> None:
     p_url.add_argument("--legacy", action="store_true", help="the old secret-path URL (contains a secret)")
     p_url.set_defaults(func=cmd_connector_url)
     args = parser.parse_args()
+    if args.account:  # wins over .env: load_env_into_process only sets what isn't set yet
+        os.environ["GDS_ACCOUNT_LABEL"] = args.account
     args.func(args)
 
 

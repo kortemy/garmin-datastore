@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.types.json import Jsonb
 
-from gds import broker, store
+from gds import accounts, broker, store
 from gds.alerts import raise_alert
 from gds.config import settings
 from gds.db import connect
@@ -519,8 +519,11 @@ def _set_account_status(
     )
 
 
-def run_tick(trigger: str, budget_s: float | None = None) -> dict[str, Any]:
+def run_tick(trigger: str, budget_s: float | None = None, label: str | None = None) -> dict[str, Any]:
+    """One sync tick for one account (`label`, default: the current account). pg_cron starts
+    one per account, each in its own invocation with its own time budget and lease."""
     s = settings()
+    label = label or accounts.current_label()
     budget_s = budget_s or s.tick_budget_s
     started = time.monotonic()
     deadline = started + budget_s - SAFETY_MARGIN_S
@@ -528,9 +531,9 @@ def run_tick(trigger: str, budget_s: float | None = None) -> dict[str, Any]:
     stats = TickStats()
 
     with connect(autocommit=True) as conn:
-        acct = _load_account(conn, s.account_label)
+        acct = _load_account(conn, label)
         if acct is None:
-            return {"status": "skipped", "reason": f"no account '{s.account_label}'"}
+            return {"status": "skipped", "reason": f"no account '{label}'"}
         lease = f"tick:{acct['id']}"
         if not acquire_lease(conn, lease, holder, budget_s + 60):
             return {"status": "skipped", "reason": "another tick is running"}
@@ -578,8 +581,8 @@ def run_tick(trigger: str, budget_s: float | None = None) -> dict[str, Any]:
             raise_alert(conn, acct["id"], "needs_reauth",
                         "Garmin no longer accepts the stored token, so the sync has stopped.\n\n"
                         "To fix it, on your computer in the garmin-datastore folder run:\n"
-                        "  uv run python -m gds.cli auth\n"
-                        "and log in with your Garmin email and password. The next scheduled tick "
+                        f"  uv run python -m gds.cli --account {label} auth\n"
+                        "and log in with the Garmin email and password. The next scheduled tick "
                         "(within 10 minutes) resumes the sync and catches up; nothing is lost.\n\n"
                         f"Detail: {e}")
         except RateLimited as e:
@@ -635,14 +638,14 @@ SYNC_NOW_BUDGET_S = 75  # short enough for a tool call; leftovers wait for the n
 SYNC_NOW_COOLDOWN_S = 60  # Claude retrying in a loop must not hammer Garmin
 
 
-def sync_now(days: int = 1) -> dict[str, Any]:
+def sync_now(days: int = 1, label: str | None = None) -> dict[str, Any]:
     """Pull the newest activities and today's data from Garmin right away (the `sync_now` tool)."""
-    s = settings()
+    label = label or accounts.current_label()
     days = max(1, min(int(days), 7))
     with connect() as conn:
-        acct = _load_account(conn, s.account_label)
+        acct = _load_account(conn, label)
         if acct is None:
-            return {"status": "skipped", "reason": f"no account '{s.account_label}'"}
+            return {"status": "skipped", "reason": f"no account '{label}'"}
         last = conn.execute(
             """select extract(epoch from now() - started_at)::int as ago_s from garmin.sync_runs
                where account_id = %s and trigger = %s and started_at > now() - make_interval(secs => %s)
@@ -653,7 +656,7 @@ def sync_now(days: int = 1) -> dict[str, Any]:
             return {"status": "skipped",
                     "reason": f"a sync_now ran {last['ago_s']} s ago; wait a minute before asking again"}
         queued = queue_fresh(conn, acct, days)
-    tick = run_tick(SYNC_NOW_TRIGGER, SYNC_NOW_BUDGET_S)
+    tick = run_tick(SYNC_NOW_TRIGGER, SYNC_NOW_BUDGET_S, label)
     with connect() as conn:
         waiting = conn.execute(
             """select count(*) as n from garmin.work_units

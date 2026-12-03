@@ -100,7 +100,7 @@ class TokenDB:
 
 @pytest.fixture
 def tokens(monkeypatch):
-    monkeypatch.setattr(strava, "configured", lambda: True)
+    monkeypatch.setattr(strava, "app_credentials", lambda conn, acct: ("id", "secret"))
     monkeypatch.setattr(strava.crypto, "decrypt", lambda *a: json.dumps(db.token))
     monkeypatch.setattr(strava, "save_token", lambda conn, acct, tok: db.saved.append(tok))
     alerts = []
@@ -112,7 +112,7 @@ def tokens(monkeypatch):
 def test_fresh_token_is_used_as_is(tokens, monkeypatch):
     db, _ = tokens
     db.token["expires_at"] = (dt.datetime.now(dt.UTC) + dt.timedelta(hours=3)).timestamp()
-    monkeypatch.setattr(strava, "_post_token", lambda data: pytest.fail("should not refresh"))
+    monkeypatch.setattr(strava, "_post_token", lambda app, data: pytest.fail("should not refresh"))
     assert strava.access_token(db, ACCT) == "old"
 
 
@@ -120,19 +120,20 @@ def test_stale_token_is_refreshed_and_saved_before_use(tokens, monkeypatch):
     db, _ = tokens
     sent = {}
 
-    def post(data):
-        sent.update(data)
+    def post(app, data):
+        sent.update(data, app=app)
         return httpx.Response(200, json={"access_token": "new", "refresh_token": "r2", "expires_at": 9e9})
     monkeypatch.setattr(strava, "_post_token", post)
     assert strava.access_token(db, ACCT) == "new"
-    assert sent == {"grant_type": "refresh_token", "refresh_token": "r1"}
+    assert sent == {"grant_type": "refresh_token", "refresh_token": "r1", "app": ("id", "secret")}
     assert db.saved[0]["refresh_token"] == "r2"  # rotated refresh token persisted
     assert any("for update" in q for q in db.sql)
 
 
 def test_revoked_grant_flags_reauth_and_alerts(tokens, monkeypatch):
     db, alerts = tokens
-    monkeypatch.setattr(strava, "_post_token", lambda data: httpx.Response(400, json={"message": "Bad Request"}))
+    monkeypatch.setattr(strava, "_post_token",
+                        lambda app, data: httpx.Response(400, json={"message": "Bad Request"}))
     with pytest.raises(ToolError, match="strava-auth"):
         strava.access_token(db, ACCT)
     assert any("status = 'needs_reauth'" in q for q in db.sql)
@@ -142,7 +143,7 @@ def test_revoked_grant_flags_reauth_and_alerts(tokens, monkeypatch):
 def test_needs_reauth_status_refuses_without_calling_strava(tokens, monkeypatch):
     db, _ = tokens
     db.status = "needs_reauth"
-    monkeypatch.setattr(strava, "_post_token", lambda data: pytest.fail("should not call Strava"))
+    monkeypatch.setattr(strava, "_post_token", lambda app, data: pytest.fail("should not call Strava"))
     with pytest.raises(ToolError, match="re-authorization"):
         strava.access_token(db, ACCT)
 

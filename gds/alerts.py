@@ -1,6 +1,8 @@
-"""Failure alerts (FR-13): email via Resend, deduped to one per condition per 24 h.
+"""Failure alerts (FR-13): email via Resend, deduped to one per condition per account per 24 h.
 
-Without RESEND_API_KEY the alert is still recorded in garmin.alerts (delivered = false).
+ALERT_EMAIL (the operator) gets every alert; an account's own `alert_email`, if set, gets that
+account's alerts too. Without RESEND_API_KEY the alert is still recorded in garmin.alerts
+(delivered = false).
 """
 
 import json
@@ -19,15 +21,22 @@ log = logging.getLogger(__name__)
 RESEND_URL = "https://api.resend.com/emails"
 
 
-def send_email(subject: str, text: str, idempotency_key: str | None = None) -> str | None:
+def recipients(account_email: str | None = None) -> list[str]:
+    out = [e for e in (settings().alert_email, (account_email or "").strip()) if e]
+    return list(dict.fromkeys(e.lower() for e in out))
+
+
+def send_email(subject: str, text: str, idempotency_key: str | None = None,
+               account_email: str | None = None) -> str | None:
     """Send one plain-text alert. Returns Resend's email id, or None if not configured or failed.
 
     Retries once on 429/5xx (honouring Retry-After), never on other 4xx.
     """
     s = settings()
-    if not (s.resend_api_key and s.alert_email):
+    to = recipients(account_email)
+    if not (s.resend_api_key and to):
         return None
-    body = json.dumps({"from": s.alert_from, "to": [s.alert_email], "subject": subject, "text": text}).encode()
+    body = json.dumps({"from": s.alert_from, "to": to, "subject": subject, "text": text}).encode()
     headers = {
         "Authorization": f"Bearer {s.resend_api_key}",
         "Content-Type": "application/json",
@@ -67,9 +76,13 @@ def raise_alert(conn: psycopg.Connection, acct: uuid.UUID | None, condition: str
     ).fetchone()
     if recent:
         return
+    account = conn.execute("select label, alert_email from garmin.accounts where id = %s",
+                           (acct,)).fetchone() if acct else None
+    subject = f"[garmin-datastore] {condition}" + (f" ({account['label']})" if account else "")
     # One key per condition per day: a retried tick can't send the same alert twice.
     key = f"{acct}-{condition}-{time.strftime('%Y%m%d')}"
-    email_id = send_email(f"[garmin-datastore] {condition}", message, idempotency_key=key)
+    email_id = send_email(subject, message, idempotency_key=key,
+                          account_email=account["alert_email"] if account else None)
     conn.execute(
         "insert into garmin.alerts (account_id, condition, message, delivered) values (%s, %s, %s, %s)",
         (acct, condition, message + (f"\n(resend id: {email_id})" if email_id else ""), email_id is not None),

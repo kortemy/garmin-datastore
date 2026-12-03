@@ -1,4 +1,4 @@
-# Daily backup trigger (design §9): calls the tick endpoint in case pg_cron stops.
+# Daily backup trigger (design §9): calls the tick endpoint, once per account, in case pg_cron stops.
 # Needs repository secrets GDS_BASE_URL and TICK_SECRET (`gds setup` sets them with the GitHub CLI).
 name: Backup tick
 
@@ -12,7 +12,7 @@ permissions: {}
 jobs:
   tick:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 30
     env:
       GDS_BASE_URL: ${{ secrets.GDS_BASE_URL }}
       TICK_SECRET: ${{ secrets.TICK_SECRET }}
@@ -20,9 +20,18 @@ jobs:
       - name: Skip when not configured
         if: env.GDS_BASE_URL == '' || env.TICK_SECRET == ''
         run: echo "::notice::GDS_BASE_URL / TICK_SECRET secrets not set; nothing to do."
-      - name: POST /api/tick
+      - name: POST /api/tick for each account
         if: env.GDS_BASE_URL != '' && env.TICK_SECRET != ''
         run: |
-          curl -fsS --max-time 300 -X POST "${GDS_BASE_URL%/}/api/tick" \
-            -H "Content-Type: application/json" -H "X-GDS-Secret: ${TICK_SECRET}" \
-            -d '{"source": "github_backup"}'
+          base="${GDS_BASE_URL%/}"
+          labels=$(curl -fsS --max-time 30 -X POST "$base/api/accounts" -H "X-GDS-Secret: ${TICK_SECRET}" \
+            | python3 -c 'import json, sys; print(" ".join(json.load(sys.stdin)["accounts"]))')
+          failed=0
+          for label in $labels; do  # labels are [a-z0-9_] only
+            echo "::group::tick $label"
+            curl -fsS --max-time 300 -X POST "$base/api/tick" \
+              -H "Content-Type: application/json" -H "X-GDS-Secret: ${TICK_SECRET}" \
+              -d "{\"source\": \"github_backup\", \"account\": \"$label\"}" || failed=1
+            echo; echo "::endgroup::"
+          done
+          exit $failed

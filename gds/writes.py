@@ -23,8 +23,7 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.types.json import Jsonb
 
-from gds import broker, engine, store, strava, workout_builder
-from gds.config import settings
+from gds import accounts, broker, engine, store, strava, workout_builder
 from gds.db import connect
 from gds.domains import activity_domains
 from gds.domains._util import dashed_uuid
@@ -79,9 +78,9 @@ class Plan:
 
 def _account(conn: psycopg.Connection) -> dict[str, Any]:
     row = conn.execute("select id, home_timezone, status from garmin.accounts where label = %s",
-                       (settings().account_label,)).fetchone()
+                       (accounts.current_label(),)).fetchone()
     if not row:
-        raise ToolError("No Garmin account is configured for this deployment.")
+        raise ToolError("No Garmin account is configured for this connection.")
     return row
 
 
