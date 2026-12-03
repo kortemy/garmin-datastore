@@ -939,3 +939,11 @@ and the intraday arrays keep every sample).
   wellness units fetched in that slot and wrote the snapshot; the read tool returned it as
   `gds_reader`. That row was deleted again: it came from the old 3-hour pass's 18:20 fetch, so its
   label would have been wrong.
+- **Production** (new code live from ~18:20 UTC on 2 Dec): incremental passes ran at 19:00, 23:00,
+  03:00 and 07:00 UTC (= 20:00, 00:00, 04:00, 08:00 CET). Each slot's snapshot was written by the same
+  tick, about 1.5 min after the boundary (`captured_local` 20:01, 00:01, 04:01, 08:01). In between,
+  ticks find nothing due. Afternoon vs. night is now visible: 2 Dec 20:00 BB 30 / 24:00 BB 19;
+  3 Dec 04:00 BB 25 / 08:00 BB 44, readiness 50 at 07:42. A switchover tick wrote a 16:00 row from
+  a fetch at about 19:20 local. It was deleted for the same reason. The 3 Dec 08:00 snapshot has
+  no sleep score or HRV: Garmin returned an empty sleep record and no HRV for that night by
+  07:00 UTC, the same as the live daily row. Data gap, not a capture issue.
