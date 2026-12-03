@@ -426,19 +426,24 @@ def cmd_owner_password(_: argparse.Namespace) -> None:
     data. Only its scrypt hash is stored (garmin.accounts.login_hash). The person who uses the
     account types it, at the connector sign-in together with the account name."""
     load_env_into_process()
+    import psycopg
+    from psycopg.rows import dict_row
+
     from gds import tokens
-    from gds.config import settings
-    from gds.db import connect
     from gds.oauth import hash_password
 
-    label = settings().account_label
+    # Only DATABASE_URL is needed, so this also works before `gds setup` (README step 5).
+    url = os.environ.get("DATABASE_URL", "")
+    if not url or "<" in url:
+        sys.exit("Set DATABASE_URL in .env first (README, step 3).")
+    label = os.environ.get("GDS_ACCOUNT_LABEL") or "default"
     print(f"\nConnector password for account '{label}' (12+ characters). Input is hidden.")
     first = getpass.getpass("New password: ")
     if len(first) < 12:
         sys.exit("Too short: use at least 12 characters.")
     if getpass.getpass("Repeat: ") != first:
         sys.exit("The two entries don't match.")
-    with connect() as conn:
+    with psycopg.connect(url, prepare_threshold=None, row_factory=dict_row) as conn:
         acct = tokens.ensure_account(conn, label)
         conn.execute("update garmin.accounts set login_hash = %s where id = %s", (hash_password(first), acct))
     print(f"Saved (takes effect right away). Sign in at the connector with account '{label}' and this password.")

@@ -247,7 +247,9 @@ mapping/normalisation logic.
 
 - **Destructive writes to Garmin**: deleting activities or health records (FR-18).
 - **Multi-user hosting in v1.** One account per deployment. Multi-user is *designed
-  for* (§4.7) but not built.
+  for* (§4.7) but not built. *Since 2026-12-03 one deployment can serve several trusted
+  people, each signed in to their own account and isolated from the others' data
+  (design §26). Self-service sign-up for strangers is still out of scope.*
 - **Strava data sync.** Strava data isn't copied into the database; Strava's own connector
   stays the Fitness project's way to read it. The only Strava link is the W-9 write.
 - **A UI or dashboard.** The database and Claude are the interface for v1.

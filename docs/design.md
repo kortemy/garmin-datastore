@@ -110,6 +110,12 @@ so nothing is reachable through Supabase client keys (NFR-2).
 > `SET LOCAL ROLE` from the worker (no extra password). The deployed app logs in as
 > **`gds_worker`** through the pooler (BYPASSRLS, DML on `garmin.*`, no Vault, no DDL);
 > `postgres` is used only from the owner's machine (`gds migrate`, `gds setup`, CLI). See §23.
+>
+> **As built (§26, several accounts):** read tools no longer go through the worker. Each
+> account has its own reader **LOGIN** `gds_r_<12 hex of its id>` (NOINHERIT, member of
+> `gds_reader` with INHERIT, 5 s, read-only by default). The `gds_reader_select` policies
+> admit only rows where `account_id = garmin.reader_account()`, which maps `session_user`
+> to its account. `gds_worker` is no longer a member of `gds_reader`.
 
 ### 4.2 Core / operational tables
 
@@ -357,6 +363,9 @@ once, one can end up holding a dead token, which means a forced re-auth.
   refresh tokens 90 days; both are stored hashed.
 - Later, for multi-user, the owner login is swapped for Supabase Auth. The provider
   interface stays the same (FR-22/23).
+  *As built (§26): no Supabase Auth. The sign-in page asks for an account name and that
+  account's password (`accounts.login_hash`); tokens are bound to the account, and the token's
+  subject (the label) scopes every tool.*
 - *(M0 only: a long random secret URL path to test connectivity before OAuth exists.
   It is removed in M4.)*
 
@@ -466,9 +475,9 @@ if it rules this use out.
 
 | Job | Where | Schedule | What |
 |---|---|---|---|
-| `gds_tick` | Supabase `pg_cron` + `pg_net` | every 10 min | `POST {VERCEL_URL}/api/tick` with `X-GDS-Secret` (secret stored in Supabase **Vault**) |
+| `gds_tick` | Supabase `pg_cron` + `pg_net` | every 10 min | `POST {VERCEL_URL}/api/tick` with `X-GDS-Secret` (secret stored in Supabase **Vault**); one request per account that has a Garmin token, body `{"account": label}` (§26) |
 | `gds_watchdog` | Supabase `pg_cron` | daily 06:00 UTC | If no successful run in 24 h, account `needs_reauth`, or units stuck failed → email via **Resend directly from Postgres** (`pg_net`), so alerts work even if Vercel is down |
-| `backup-tick` | GitHub Actions | daily 04:17 UTC | `curl` the tick endpoint, in case `pg_cron` breaks (repo secrets `GDS_BASE_URL`, `TICK_SECRET`, set by `gds setup`). A failed run makes GitHub email the owner |
+| `backup-tick` | GitHub Actions | daily 04:17 UTC | `curl` the tick endpoint, in case `pg_cron` breaks (repo secrets `GDS_BASE_URL`, `TICK_SECRET`, set by `gds setup`); lists accounts with `/api/accounts` and ticks each. A failed run makes GitHub email the owner |
 | CI | GitHub Actions | on push/PR | ruff + pytest; gitleaks over the whole history; every migration applied with `gds migrate` to a fresh `supabase/postgres` service container, then role/job/privilege checks |
 
 **Alerting from the app** (FR-13): `Alerter` protocol with a `ResendAlerter`
@@ -482,10 +491,11 @@ The weekly Claude review also calls `get_sync_status` and mentions stale data
 | Secret | Lives in | Used by |
 |---|---|---|
 | `DATABASE_URL` (pooler, `postgres`) | local `.env` only | `gds migrate`, `gds setup`, local CLI |
-| `WORKER_DATABASE_URL` (pooler, `gds_worker`) | local `.env` → Vercel env as `DATABASE_URL` | app (read tools drop to `gds_reader` via `SET LOCAL ROLE`) |
+| `WORKER_DATABASE_URL` (pooler, `gds_worker`) | local `.env` → Vercel env as `DATABASE_URL` | app (read tools connect as the account's reader login instead, §26) |
 | `TOKEN_ENC_KEY` | Vercel env, local `.env` (for `gds auth`) | token broker |
 | `TICK_SECRET` | Vercel env + Supabase Vault + GitHub secret | `/api/tick`, `/api/sync`, backup tick |
-| `OWNER_PASSWORD_HASH` | Vercel env | OAuth owner login (tokens are opaque, hashed in the DB; no signing key) |
+| Connector passwords | `garmin.accounts.login_hash` (scrypt, per account, set with `gds owner-password`); `OWNER_PASSWORD_HASH` in Vercel env only as the old fallback for `GDS_ACCOUNT_LABEL` | OAuth sign-in (tokens are opaque, hashed in the DB; no signing key) |
+| Reader login passwords | not stored: HMAC of the role name with `TOKEN_ENC_KEY`; the DB holds only a SCRAM verifier | read tools, `query_sql` (§26) |
 | `RESEND_API_KEY`, `ALERT_EMAIL` | Vercel env + Supabase Vault | alerts |
 | `STRAVA_CLIENT_ID` / `_SECRET` | Vercel env | W-9 |
 
@@ -494,7 +504,9 @@ The weekly Claude review also calls `get_sync_status` and mentions stale data
 - Garmin token encrypted at rest. A DB dump alone doesn't expose it.
 - `garmin` schema isn't exposed via REST. RLS is on with no permissive policies.
   The Storage bucket is private.
-- `query_sql` runs as `gds_reader`, read-only transaction, statement timeout, row cap.
+- `query_sql` runs as the signed-in account's reader login (a `gds_reader` member), read-only
+  transaction, statement timeout, row cap. Row-level policies keyed on `session_user` keep it to
+  that account's rows, even if the SQL switches role (§26).
 - All HTTP endpoints authenticate (shared secret or OAuth). The health endpoint
   returns only `ok`.
 
@@ -947,3 +959,94 @@ and the intraday arrays keep every sample).
   a fetch at about 19:20 local. It was deleted for the same reason. The 3 Dec 08:00 snapshot has
   no sleep score or HRV: Garmin returned an empty sleep record and no HRV for that night by
   07:00 UTC, the same as the live daily row. Data gap, not a capture issue.
+
+## 26. Several accounts (2026-12-03)
+
+A second person wanted their own Garmin data in front of their own AI agent, without seeing anyone
+else's. The data model was account-scoped from the start (FR-22), so this was a question of
+identity and enforcement, not schema. Two options were weighed: a separate deployment per person
+(nothing shared), or **one deployment that separates the accounts itself**, which was chosen. The
+operator still sees everything (as `postgres` and `gds_worker`), so this is for people who trust
+the operator, not for strangers.
+
+**Identity.** The connector URL stays `https://gds.lilic.dev/mcp` for everyone. The sign-in page
+asks for an **account name** (the account's label; blank = `GDS_ACCOUNT_LABEL`) and that account's
+password, a scrypt hash in `garmin.accounts.login_hash` set with `gds --account <name> owner-password`.
+`OWNER_PASSWORD_HASH` only remains as a fallback for the default account. Wrong account and wrong
+password give the same answer ("Wrong account or password."), and an unknown account still costs a
+scrypt check. Failures are limited to 10 per account per hour and 50 per hour in total.
+`oauth_codes` and `oauth_tokens` carry `account_id` (NOT NULL, cascade), refresh keeps it, and the
+token's `subject` is the account's label. A token with no account is refused at issue time.
+
+**Scoping in the app.** Every MCP tool is wrapped (`_scoped` in `gds/app.py`): it reads the label
+from the request's access token and runs the tool inside `accounts.use(label)`, a ContextVar that
+also reaches the worker thread of sync tools. No token, no call: it fails closed with a
+"reconnect" error. Read tools, writes, `sync_now`, `request_resync` and `get_sync_status` all take
+their account from `accounts.current_label()`. The CLI, `/api/tick`, `/api/sync` and the legacy
+secret-path connector have no token; they use an explicit `account` (CLI `--account`, request
+body) or `GDS_ACCOUNT_LABEL`.
+
+**Enforcement in the database.** The ContextVar decides which account the app *asks* about; the
+database decides what a connection *can* see, so a bug in a tool or hostile SQL in `query_sql`
+can't cross accounts.
+- Each account has a reader **login**, `gds_r_<first 12 hex of its id>`. The name is opaque, since
+  `pg_roles` is visible to every login. It is NOINHERIT, a member of `gds_reader` WITH INHERIT
+  (so it gets exactly `gds_reader`'s grants), connection limit 20, `statement_timeout` 5 s, and
+  read-only by default. Its password is an HMAC of the role name keyed with `TOKEN_ENC_KEY`, so
+  nothing new is stored or pushed to Vercel; the database gets only a SCRAM verifier.
+  `accounts.reader_role` records it. `gds account add`, `gds auth`, `gds setup` and
+  `gds account readers` create or refresh the login (they need the admin connection).
+- Every `gds_reader_select` policy is now `using (account_id = (select garmin.reader_account()))`
+  (`id` on `accounts`). `garmin.reader_account()` is a security-definer lookup of
+  `accounts.reader_role = session_user`. `session_user` can't be changed from SQL. The only role
+  a reader login may switch to is `gds_reader`, whose policies are these same ones; switching to
+  `gds_worker` is refused (`permission denied to set role`).
+- `gds_worker` is no longer a member of `gds_reader`. Read tools connect as the reader login
+  (`accounts.reader_connection`, read-only transaction), not via `SET LOCAL ROLE`.
+- New reader tables need the same policy shape; a policy without the account condition would
+  leak across accounts.
+
+**Sync per account.** `gds_tick` now posts once per account that has a Garmin token, with
+`{"account": label}`. Each request is its own tick, with its own lease `tick:<account>` and 240 s
+budget. The backup Action asks `/api/accounts` (secret-protected) for the labels and ticks each.
+Alerts name the account in the subject and go to `ALERT_EMAIL` plus the account's optional
+`alert_email`. The watchdog's re-auth hint says `gds --account <label> auth`.
+
+**Strava.** A new Strava API app connects a single athlete, so an account can have its own app
+(`garmin.strava_apps`, client secret encrypted like the Garmin token):
+`gds --account <name> strava-auth --own-app`. Without one, the deployment's app is used.
+
+**CLI.** A global `--account <label>`; `gds account list | add <label> [--alert-email] | readers`;
+`gds auth` asks for a Garmin verification code if the account uses two-step login;
+`gds owner-password` writes the hash to the database and works before `gds setup`. `gds doctor`
+checks each account (token, connector password, sync, alerts, Strava) and each reader login: it
+maps to its account, sees only its own account row, and can't switch to `gds_worker`.
+
+**Migrations.** `20261203120000_multi_account` (additive: account columns and label check,
+`account_id` on codes/tokens with the single existing account backfilled, `strava_apps`,
+`reader_account()`, per-account cron fan-out, watchdog hint) and
+`20261203130000_reader_rls_per_account` (policies rewritten, NOT NULL on the token account,
+`revoke gds_reader from gds_worker`). The first is safe with the old code still running; the
+second needs the new code, so it was applied right after the deploy.
+
+**Verification.**
+- 224 unit tests (`tests/test_multi_account_units.py` covers labels, the fail-closed token, the
+  wrapper keeping tool signatures, thread propagation, reader role/password, sign-in per account,
+  rate limits, token subject, tick body, alert recipients and Strava apps).
+- `scripts/oauth_e2e.py` now creates two throwaway accounts with their own passwords and reader
+  logins, plus a marker row for one of them, and runs 24 checks against the real database: A's
+  password doesn't open B, each token sees only its own rows through the tools and `query_sql`,
+  `garmin_tokens` stays unreadable, `set_config('role', 'gds_worker')` fails, switching to
+  `gds_reader` still sees no other account's rows, refresh keeps the account, rotation and
+  revocation. It removes the accounts and logins afterwards.
+- **Production** (commit `4b3869e`, deployed and aliased to gds.lilic.dev): both migrations
+  applied (`gds migrate`: 19 of 19), and the default account got its reader login. The existing
+  Claude connector token kept working, now bound to `default`. Through it,
+  `query_sql` reports that login as `session_user`, sees 1 account and 702 days, and the role
+  escape fails with "permission denied to set role gds_worker". The cron fan-out reached the
+  app, `gds_worker` is no longer in `gds_reader`, no tokens are left without an account, and no
+  e2e data is left behind. CI green.
+
+**Open.** The second person's account isn't added yet: it needs them to type their Garmin login
+and connector password (README step 11). Not run live yet: the two-step code prompt and a
+per-account Strava app.

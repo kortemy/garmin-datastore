@@ -164,7 +164,7 @@ def main() -> None:
             # gds_reader is the one role the login may switch to; its policies key on the login too
             via_group = rows(tool(c, ta["access_token"], "query_sql", {"sql":
                              "select set_config('role', 'gds_reader', true) as r, "
-                             "(xpath('/row/n/text()', query_to_xml('select count(*) as n from garmin.daily_summary "
+                             "(xpath('//n/text()', query_to_xml('select count(*) as n from garmin.daily_summary "
                              "where account_id <> (select garmin.reader_account())', false, false, '')))[1]::text "
                              "as other_rows"}))
             check(via_group and via_group[0].get("other_rows") == "0",
